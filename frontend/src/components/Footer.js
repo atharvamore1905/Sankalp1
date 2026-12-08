@@ -1,5 +1,5 @@
 import { Link } from "react-router-dom";
-import { Mail, Shield, ArrowUpRight } from "lucide-react";
+import { Shield, ArrowUpRight } from "lucide-react";
 import { BrandMark } from "@/components/ds";
 
 const Footer = () => {
@@ -25,9 +25,9 @@ const Footer = () => {
   return (
     <footer className="mt-auto border-t border-[#E1E5E2] bg-[#FAF8F3] text-[#021227]" data-testid="footer">
       <div className="container-shell py-12 lg:py-14">
-        <div className="grid gap-10 md:grid-cols-2 lg:grid-cols-12">
+        <div className="grid gap-10 md:grid-cols-3 lg:grid-cols-12">
           {/* Brand Column (transparent logo directly on light ivory surface, no duplicate label) */}
-          <div className="space-y-4 lg:col-span-4">
+          <div className="space-y-4 lg:col-span-5">
             <Link to="/" className="inline-block rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0D7377]">
               <BrandMark size="lg" />
             </Link>
@@ -78,7 +78,7 @@ const Footer = () => {
           </div>
 
           {/* Ecosystem Modules */}
-          <div className="lg:col-span-3">
+          <div className="lg:col-span-4">
             <h3 className="font-sans text-xs font-semibold uppercase tracking-[0.12em] text-[#0D7377]">
               Ecosystem Modules
             </h3>
@@ -95,26 +95,6 @@ const Footer = () => {
                 </li>
               ))}
             </ul>
-          </div>
-
-          {/* Contact */}
-          <div className="lg:col-span-2">
-            <h3 className="font-sans text-xs font-semibold uppercase tracking-[0.12em] text-[#0D7377]">
-              Support
-            </h3>
-            <div className="mt-4 space-y-3 text-sm text-[#021227]">
-              <a
-                href="mailto:support@sankalp.ai"
-                data-testid="contact-email"
-                className="inline-flex items-center gap-2 font-medium text-[#021227] transition-colors hover:text-[#0D7377]"
-              >
-                <Mail className="h-4 w-4 text-[#0D7377]" aria-hidden="true" />
-                <span>support@sankalp.ai</span>
-              </a>
-              <p className="text-xs leading-relaxed text-[#667477]">
-                Explore immediately with Guest Mode or create an account to save milestones.
-              </p>
-            </div>
           </div>
         </div>
       </div>
