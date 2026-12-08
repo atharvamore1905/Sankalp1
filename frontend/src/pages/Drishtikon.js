@@ -1,18 +1,46 @@
 import { useState, useEffect } from "react";
 import axios from "axios";
-import { BarChart3, TrendingUp, DollarSign, Users } from "lucide-react";
-import { Card, CardContent } from "@/components/ui/card";
-import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, Legend } from "recharts";
+import { BarChart3, TrendingUp, IndianRupee, Briefcase, Award } from "lucide-react";
+import {
+  BarChart,
+  Bar,
+  XAxis,
+  YAxis,
+  CartesianGrid,
+  Tooltip,
+  ResponsiveContainer,
+  PieChart,
+  Pie,
+  Cell,
+  Legend,
+} from "recharts";
+import { useAuth } from "../context/AuthContext";
+import { API } from "../lib/api";
+import { formatApiError } from "../lib/errors";
+import {
+  PageHeader,
+  StatCard,
+  LoadingState,
+  ErrorState,
+} from "@/components/ds";
 
-const BACKEND_URL = process.env.REACT_APP_BACKEND_URL || '';
-const API = `${BACKEND_URL}/api`;
-
-const COLORS = ['#667eea', '#764ba2', '#f093fb', '#4facfe', '#43e97b', '#fa709a', '#fee140', '#30cfd0'];
+const CHART_PALETTE = [
+  "#0D7377",
+  "#021227",
+  "#149196",
+  "#1C3A63",
+  "#4AA3A6",
+  "#3B587E",
+  "#08494C",
+  "#667477",
+];
 
 const Drishtikon = () => {
+  const { user } = useAuth();
   const [insights, setInsights] = useState(null);
   const [salaryTrends, setSalaryTrends] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
 
   useEffect(() => {
     fetchData();
@@ -20,423 +48,294 @@ const Drishtikon = () => {
 
   const fetchData = async () => {
     setLoading(true);
+    setError("");
     try {
       const [insightsRes, salaryRes] = await Promise.all([
         axios.get(`${API}/drishtikon/insights`),
-        axios.get(`${API}/drishtikon/salary-trends`)
+        axios.get(`${API}/drishtikon/salary-trends`),
       ]);
       setInsights(insightsRes.data);
       setSalaryTrends(salaryRes.data.salary_trends || []);
-    } catch (error) {
-      console.error("Error fetching data:", error);
+    } catch (err) {
+      setError(formatApiError(err, "Failed to load market insights."));
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
-  if (loading) return <div className="loading">Loading insights...</div>;
-  if (!insights) return <div className="error">Failed to load insights</div>;
+  const wrapperClass = user ? "space-y-6" : "container-shell py-8 space-y-6";
+
+  if (loading) {
+    return (
+      <div className={wrapperClass}>
+        <PageHeader
+          eyebrow="Drishtikon • Market Intelligence"
+          title="DRISHTIKON"
+          subtitle="Industry compensation benchmarks, demand signals, and emerging skill trends."
+          icon={BarChart3}
+        />
+        <LoadingState cards={4} columns={2} label="Loading market insights" />
+      </div>
+    );
+  }
+
+  if (error || !insights) {
+    return (
+      <div className={wrapperClass}>
+        <ErrorState
+          title="Market insights unavailable"
+          message={error || "Could not retrieve analytics from the catalog."}
+          onRetry={fetchData}
+        />
+      </div>
+    );
+  }
+
+  const maxSkillDemand = insights.top_emerging_skills?.[0]?.demand || 1;
+  const topSalaryData = salaryTrends.slice(0, 8).map((item) => ({
+    ...item,
+    shortCategory:
+      item.category.length > 22 ? `${item.category.slice(0, 20)}…` : item.category,
+  }));
 
   return (
-    <div className="drishtikon-page" data-testid="drishtikon-page">
-      <div className="page-header">
-        <div className="container">
-          <BarChart3 size={48} />
-          <h1 className="page-title" data-testid="page-title">DRISHTIKON</h1>
-          <p className="page-subtitle">Career Insights Dashboard</p>
-        </div>
+    <div className={wrapperClass} data-testid="drishtikon-page">
+      <PageHeader
+        eyebrow="Drishtikon • Market Intelligence"
+        title="DRISHTIKON"
+        subtitle="Understand market trends, salary benchmarks by domain, and the skills appearing most frequently across roles."
+        icon={BarChart3}
+      />
+
+      {/* KPI Metrics Row */}
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <StatCard
+          label="High Demand Jobs"
+          value={insights.high_demand_count}
+          hint="Roles flagged High demand"
+          icon={TrendingUp}
+          tone="teal"
+          valueTestId="high-demand-count"
+        />
+        <StatCard
+          label="Average Salary"
+          value={`₹${(insights.salary_insights.average / 100000).toFixed(1)}L`}
+          hint="Annual benchmark across catalog"
+          icon={IndianRupee}
+          tone="navy"
+          valueTestId="avg-salary"
+        />
+        <StatCard
+          label="Jobs Analyzed"
+          value={insights.total_jobs_analyzed}
+          hint="Published roles evaluated"
+          icon={Briefcase}
+          tone="teal"
+          valueTestId="jobs-analyzed"
+        />
+        <StatCard
+          label="Top Skills Tracked"
+          value={insights.top_emerging_skills.length}
+          hint="Most requested competencies"
+          icon={Award}
+          tone="neutral"
+          valueTestId="top-skills-count"
+        />
       </div>
 
-      <div className="container">
-        <div className="stats-grid">
-          <Card className="stat-card">
-            <CardContent className="stat-content">
-              <div className="stat-icon" style={{ background: 'rgba(102, 126, 234, 0.1)' }}>
-                <TrendingUp size={28} color="#667eea" />
-              </div>
-              <div className="stat-info">
-                <h3 data-testid="high-demand-count">{insights.high_demand_count}</h3>
-                <p>High Demand Jobs</p>
-              </div>
-            </CardContent>
-          </Card>
+      {/* Charts Grid */}
+      <div className="grid gap-6 lg:grid-cols-12">
+        {/* Horizontal Bar Chart */}
+        <section className="surface-card p-6 lg:col-span-7">
+          <div className="mb-4">
+            <h2 className="font-display text-xl font-bold text-[#021227]">
+              Salary Trends by Domain
+            </h2>
+            <p className="text-xs text-[#667477]">
+              Average annual compensation (in ₹ Lakhs) across top career categories
+            </p>
+          </div>
+          <div className="h-[360px] w-full">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart
+                data={topSalaryData}
+                layout="vertical"
+                margin={{ top: 8, right: 24, left: 8, bottom: 8 }}
+              >
+                <CartesianGrid strokeDasharray="3 3" stroke="#E1E5E2" horizontal={false} />
+                <XAxis
+                  type="number"
+                  tickFormatter={(v) => `₹${(v / 100000).toFixed(0)}L`}
+                  tick={{ fill: "#667477", fontSize: 12 }}
+                  axisLine={{ stroke: "#CBD2CE" }}
+                />
+                <YAxis
+                  type="category"
+                  dataKey="shortCategory"
+                  width={155}
+                  tick={{ fill: "#021227", fontSize: 12, fontWeight: 500 }}
+                  axisLine={{ stroke: "#CBD2CE" }}
+                />
+                <Tooltip
+                  formatter={(value) => [`₹${(value / 100000).toFixed(1)}L / year`, "Avg Salary"]}
+                  contentStyle={{
+                    backgroundColor: "#FFFFFF",
+                    border: "1px solid #E1E5E2",
+                    borderRadius: "0.75rem",
+                    fontSize: "0.8125rem",
+                  }}
+                />
+                <Bar dataKey="average_salary" fill="#0D7377" radius={[0, 6, 6, 0]} barSize={22} />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </section>
 
-          <Card className="stat-card">
-            <CardContent className="stat-content">
-              <div className="stat-icon" style={{ background: 'rgba(67, 233, 123, 0.1)' }}>
-                <DollarSign size={28} color="#43e97b" />
-              </div>
-              <div className="stat-info">
-                <h3 data-testid="avg-salary">₹{(insights.salary_insights.average / 100000).toFixed(1)}L</h3>
-                <p>Average Salary</p>
-              </div>
-            </CardContent>
-          </Card>
+        {/* Donut Chart for Domain Distribution */}
+        <section className="surface-card p-6 lg:col-span-5">
+          <div className="mb-4">
+            <h2 className="font-display text-xl font-bold text-[#021227]">
+              Trending Domains
+            </h2>
+            <p className="text-xs text-[#667477]">
+              Distribution of analyzed job roles across domains
+            </p>
+          </div>
+          <div className="h-[360px] w-full">
+            <ResponsiveContainer width="100%" height="100%">
+              <PieChart>
+                <Pie
+                  data={insights.trending_domains.slice(0, 7)}
+                  dataKey="job_count"
+                  nameKey="domain"
+                  cx="50%"
+                  cy="45%"
+                  innerRadius={56}
+                  outerRadius={98}
+                  paddingAngle={2}
+                >
+                  {insights.trending_domains.slice(0, 7).map((entry, index) => (
+                    <Cell
+                      key={`cell-${entry.domain}-${index}`}
+                      fill={CHART_PALETTE[index % CHART_PALETTE.length]}
+                    />
+                  ))}
+                </Pie>
+                <Tooltip
+                  formatter={(value) => [`${value} roles`, "Count"]}
+                  contentStyle={{
+                    backgroundColor: "#FFFFFF",
+                    border: "1px solid #E1E5E2",
+                    borderRadius: "0.75rem",
+                    fontSize: "0.8125rem",
+                  }}
+                />
+                <Legend
+                  verticalAlign="bottom"
+                  height={64}
+                  wrapperStyle={{ fontSize: "12px", color: "#021227" }}
+                />
+              </PieChart>
+            </ResponsiveContainer>
+          </div>
+        </section>
+      </div>
 
-          <Card className="stat-card">
-            <CardContent className="stat-content">
-              <div className="stat-icon" style={{ background: 'rgba(240, 147, 251, 0.1)' }}>
-                <Users size={28} color="#f093fb" />
-              </div>
-              <div className="stat-info">
-                <h3 data-testid="jobs-analyzed">{insights.total_jobs_analyzed}</h3>
-                <p>Jobs Analyzed</p>
-              </div>
-            </CardContent>
-          </Card>
-
-          <Card className="stat-card">
-            <CardContent className="stat-content">
-              <div className="stat-icon" style={{ background: 'rgba(79, 172, 254, 0.1)' }}>
-                <BarChart3 size={28} color="#4facfe" />
-              </div>
-              <div className="stat-info">
-                <h3 data-testid="top-skills-count">{insights.top_emerging_skills.length}</h3>
-                <p>Top Skills Tracked</p>
-              </div>
-            </CardContent>
-          </Card>
+      {/* Top Emerging Skills */}
+      <section className="surface-card p-6">
+        <div className="mb-5">
+          <h2 className="font-display text-xl font-bold text-[#021227]">
+            Top Emerging Skills
+          </h2>
+          <p className="text-xs text-[#667477]">
+            Ranked by how often each skill appears in active role requirements
+          </p>
         </div>
 
-        <div className="charts-grid">
-          <Card className="chart-card">
-            <CardContent className="chart-content">
-              <h2>Salary Trends by Domain</h2>
-              <ResponsiveContainer width="100%" height={400}>
-                <BarChart data={salaryTrends.slice(0, 8)}>
-                  <CartesianGrid strokeDasharray="3 3" />
-                  <XAxis dataKey="category" angle={-45} textAnchor="end" height={100} />
-                  <YAxis />
-                  <Tooltip formatter={(value) => `₹${(value / 100000).toFixed(1)}L`} />
-                  <Bar dataKey="average_salary" fill="#667eea" />
-                </BarChart>
-              </ResponsiveContainer>
-            </CardContent>
-          </Card>
-
-          <Card className="chart-card">
-            <CardContent className="chart-content">
-              <h2>Trending Domains</h2>
-              <ResponsiveContainer width="100%" height={400}>
-                <PieChart>
-                  <Pie
-                    data={insights.trending_domains.slice(0, 8)}
-                    dataKey="job_count"
-                    nameKey="domain"
-                    cx="50%"
-                    cy="50%"
-                    outerRadius={120}
-                    label
-                  >
-                    {insights.trending_domains.slice(0, 8).map((entry, index) => (
-                      <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />
-                    ))}
-                  </Pie>
-                  <Tooltip />
-                  <Legend />
-                </PieChart>
-              </ResponsiveContainer>
-            </CardContent>
-          </Card>
-        </div>
-
-        <Card className="skills-card">
-          <CardContent className="skills-content">
-            <h2>Top Emerging Skills</h2>
-            <div className="skills-grid">
-              {insights.top_emerging_skills.map((skill, idx) => (
-                <div key={idx} className="skill-item" data-testid={`skill-item-${idx}`}>
-                  <div className="skill-rank">#{idx + 1}</div>
-                  <div className="skill-details">
-                    <h3>{skill.skill}</h3>
-                    <div className="skill-demand">
-                      <div className="demand-bar" style={{ width: `${(skill.demand / insights.top_emerging_skills[0].demand) * 100}%` }}></div>
-                    </div>
-                    <span className="demand-count">{skill.demand} mentions</span>
+        <div className="grid gap-3 md:grid-cols-2">
+          {insights.top_emerging_skills.map((skill, idx) => {
+            const pct = Math.round((skill.demand / maxSkillDemand) * 100);
+            return (
+              <div
+                key={skill.skill}
+                data-testid={`skill-item-${idx}`}
+                className="flex items-center gap-4 rounded-xl border border-[#E1E5E2] bg-[#FAF8F3] p-4"
+              >
+                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#0D7377] font-mono text-xs font-bold text-white">
+                  #{idx + 1}
+                </span>
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="truncate font-sans text-sm font-semibold text-[#021227]">
+                      {skill.skill}
+                    </h3>
+                    <span className="shrink-0 text-xs font-medium text-[#667477] tabular-nums">
+                      {skill.demand} mentions
+                    </span>
+                  </div>
+                  <div className="h-2 w-full overflow-hidden rounded-full bg-[#DCE9E6]">
+                    <div
+                      className="h-full rounded-full bg-[#0D7377] transition-[width] duration-500"
+                      style={{ width: `${pct}%` }}
+                    />
                   </div>
                 </div>
-              ))}
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* Salary Range & Sector Summary */}
+      <div className="grid gap-6 md:grid-cols-2">
+        <section className="surface-card p-6">
+          <h3 className="font-display text-lg font-bold text-[#021227]">
+            Compensation Range
+          </h3>
+          <dl className="mt-4 space-y-3 text-sm">
+            <div className="flex items-center justify-between rounded-xl bg-[#FAF8F3] px-4 py-3">
+              <dt className="text-[#667477]">Highest Average Role Salary</dt>
+              <dd className="font-bold text-[#021227] tabular-nums">
+                ₹{(insights.salary_insights.highest / 100000).toFixed(1)}L / yr
+              </dd>
             </div>
-          </CardContent>
-        </Card>
+            <div className="flex items-center justify-between rounded-xl bg-[#DCE9E6]/50 px-4 py-3">
+              <dt className="text-[#021227]">Catalog Mean Salary</dt>
+              <dd className="font-bold text-[#0D7377] tabular-nums">
+                ₹{(insights.salary_insights.average / 100000).toFixed(1)}L / yr
+              </dd>
+            </div>
+            <div className="flex items-center justify-between rounded-xl bg-[#FAF8F3] px-4 py-3">
+              <dt className="text-[#667477]">Entry Baseline Salary</dt>
+              <dd className="font-bold text-[#021227] tabular-nums">
+                ₹{(insights.salary_insights.lowest / 100000).toFixed(1)}L / yr
+              </dd>
+            </div>
+          </dl>
+        </section>
 
-        <div className="insights-grid">
-          <Card className="insight-card">
-            <CardContent>
-              <h3>Salary Insights</h3>
-              <div className="insight-items">
-                <div className="insight-item">
-                  <span className="label">Highest Salary</span>
-                  <span className="value">₹{(insights.salary_insights.highest / 100000).toFixed(1)}L/year</span>
+        <section className="surface-card p-6">
+          <h3 className="font-display text-lg font-bold text-[#021227]">
+            Domain Takeaways
+          </h3>
+          <div className="mt-4 space-y-3">
+            {insights.trending_domains.slice(0, 3).map((dom) => (
+              <div
+                key={dom.domain}
+                className="flex items-center justify-between rounded-xl border border-[#E1E5E2] bg-[#FAF8F3] px-4 py-3"
+              >
+                <div className="flex items-center gap-3">
+                  <TrendingUp className="h-4 w-4 text-[#0D7377]" aria-hidden="true" />
+                  <span className="text-sm font-semibold text-[#021227]">{dom.domain}</span>
                 </div>
-                <div className="insight-item">
-                  <span className="label">Lowest Salary</span>
-                  <span className="value">₹{(insights.salary_insights.lowest / 100000).toFixed(1)}L/year</span>
-                </div>
-                <div className="insight-item">
-                  <span className="label">Average Salary</span>
-                  <span className="value">₹{(insights.salary_insights.average / 100000).toFixed(1)}L/year</span>
-                </div>
+                <span className="text-xs font-semibold text-[#667477] tabular-nums">
+                  {dom.job_count} {dom.job_count === 1 ? "role" : "roles"}
+                </span>
               </div>
-            </CardContent>
-          </Card>
-
-          <Card className="insight-card">
-            <CardContent>
-              <h3>Market Trends</h3>
-              <div className="trend-items">
-                <div className="trend-item">
-                  <TrendingUp size={24} color="#43e97b" />
-                  <div>
-                    <p className="trend-label">High Demand Sectors</p>
-                    <p className="trend-value">Data Science, Cloud, AI/ML</p>
-                  </div>
-                </div>
-                <div className="trend-item">
-                  <TrendingUp size={24} color="#667eea" />
-                  <div>
-                    <p className="trend-label">Fastest Growing</p>
-                    <p className="trend-value">DevOps, Cybersecurity, Full-Stack</p>
-                  </div>
-                </div>
-              </div>
-            </CardContent>
-          </Card>
-        </div>
+            ))}
+          </div>
+        </section>
       </div>
-
-      <style jsx>{`
-        .drishtikon-page {
-          min-height: 100vh;
-          padding-bottom: 3rem;
-          background: #f5f7fa;
-        }
-
-        .page-header {
-          background: linear-gradient(135deg, #4facfe 0%, #00f2fe 100%);
-          color: white;
-          padding: 3rem 2rem;
-          text-align: center;
-        }
-
-        .page-title {
-          font-size: 2.5rem;
-          font-weight: 700;
-          margin: 1rem 0 0.5rem;
-        }
-
-        .page-subtitle {
-          font-size: 1.125rem;
-          opacity: 0.9;
-        }
-
-        .container {
-          max-width: 1400px;
-          margin: 0 auto;
-          padding: 2rem;
-        }
-
-        .stats-grid {
-          display: grid;
-          grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
-          gap: 1.5rem;
-          margin-bottom: 2rem;
-        }
-
-        .stat-card {
-          border: none;
-          box-shadow: 0 2px 12px rgba(0, 0, 0, 0.08);
-        }
-
-        .stat-content {
-          display: flex;
-          align-items: center;
-          gap: 1.5rem;
-          padding: 1.5rem;
-        }
-
-        .stat-icon {
-          width: 64px;
-          height: 64px;
-          border-radius: 12px;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-        }
-
-        .stat-info h3 {
-          font-size: 2rem;
-          font-weight: 700;
-          margin-bottom: 0.25rem;
-          color: #1a1a2e;
-        }
-
-        .stat-info p {
-          color: #6b7280;
-          font-size: 0.875rem;
-        }
-
-        .charts-grid {
-          display: grid;
-          grid-template-columns: repeat(auto-fit, minmax(500px, 1fr));
-          gap: 1.5rem;
-          margin-bottom: 2rem;
-        }
-
-        .chart-card {
-          box-shadow: 0 2px 12px rgba(0, 0, 0, 0.08);
-        }
-
-        .chart-content {
-          padding: 2rem;
-        }
-
-        .chart-content h2 {
-          font-size: 1.5rem;
-          margin-bottom: 1.5rem;
-          color: #1a1a2e;
-        }
-
-        .skills-card {
-          box-shadow: 0 2px 12px rgba(0, 0, 0, 0.08);
-          margin-bottom: 2rem;
-        }
-
-        .skills-content {
-          padding: 2rem;
-        }
-
-        .skills-content h2 {
-          font-size: 1.5rem;
-          margin-bottom: 1.5rem;
-          color: #1a1a2e;
-        }
-
-        .skills-grid {
-          display: grid;
-          grid-template-columns: repeat(auto-fill, minmax(400px, 1fr));
-          gap: 1rem;
-        }
-
-        .skill-item {
-          display: flex;
-          gap: 1rem;
-          padding: 1rem;
-          background: #f5f7fa;
-          border-radius: 8px;
-        }
-
-        .skill-rank {
-          font-size: 1.5rem;
-          font-weight: 700;
-          color: #667eea;
-          min-width: 50px;
-        }
-
-        .skill-details {
-          flex: 1;
-        }
-
-        .skill-details h3 {
-          font-size: 1rem;
-          margin-bottom: 0.5rem;
-          color: #1a1a2e;
-        }
-
-        .skill-demand {
-          height: 8px;
-          background: #e8ecf1;
-          border-radius: 4px;
-          overflow: hidden;
-          margin-bottom: 0.5rem;
-        }
-
-        .demand-bar {
-          height: 100%;
-          background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-          transition: width 0.3s ease;
-        }
-
-        .demand-count {
-          font-size: 0.875rem;
-          color: #6b7280;
-        }
-
-        .insights-grid {
-          display: grid;
-          grid-template-columns: repeat(auto-fit, minmax(400px, 1fr));
-          gap: 1.5rem;
-        }
-
-        .insight-card {
-          box-shadow: 0 2px 12px rgba(0, 0, 0, 0.08);
-        }
-
-        .insight-card h3 {
-          font-size: 1.25rem;
-          margin-bottom: 1.5rem;
-          color: #1a1a2e;
-        }
-
-        .insight-items {
-          display: flex;
-          flex-direction: column;
-          gap: 1rem;
-        }
-
-        .insight-item {
-          display: flex;
-          justify-content: space-between;
-          padding: 1rem;
-          background: #f5f7fa;
-          border-radius: 8px;
-        }
-
-        .insight-item .label {
-          color: #6b7280;
-        }
-
-        .insight-item .value {
-          font-weight: 700;
-          color: #1a1a2e;
-        }
-
-        .trend-items {
-          display: flex;
-          flex-direction: column;
-          gap: 1.5rem;
-        }
-
-        .trend-item {
-          display: flex;
-          gap: 1rem;
-          padding: 1rem;
-          background: #f5f7fa;
-          border-radius: 8px;
-        }
-
-        .trend-label {
-          font-size: 0.875rem;
-          color: #6b7280;
-          margin-bottom: 0.25rem;
-        }
-
-        .trend-value {
-          font-weight: 600;
-          color: #1a1a2e;
-        }
-
-        .loading, .error {
-          text-align: center;
-          padding: 3rem;
-          font-size: 1.125rem;
-        }
-
-        @media (max-width: 768px) {
-          .charts-grid, .skills-grid, .insights-grid {
-            grid-template-columns: 1fr;
-          }
-        }
-      `}</style>
     </div>
   );
 };

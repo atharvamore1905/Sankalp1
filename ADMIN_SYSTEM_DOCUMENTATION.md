@@ -8,15 +8,10 @@ Complete admin authentication and dashboard system for managing Sankalp platform
 ## 🔐 Admin Access
 
 ### Admin Credentials
-```
-Email: Admin123@gmail.com
-Password: Admin123
-```
+Configured via environment variables `ADMIN_EMAIL` and `ADMIN_PASSWORD_HASH` (never committed to source).
 
 ### Admin Login URL
-```
-https://pathfinder-ai-30.preview.emergentagent.com/admin-login
-```
+`/admin-login` on the deployed frontend domain.
 
 ---
 
@@ -79,19 +74,19 @@ Admin can manage all Jigyasa module data through tabs:
 ### Admin Authentication
 
 #### POST `/api/admin/login`
-Admin login with hardcoded credentials
+Admin login verified against environment `ADMIN_EMAIL` and `ADMIN_PASSWORD_HASH`
 ```json
 Request:
 {
-  "email": "Admin123@gmail.com",
-  "password": "Admin123"
+  "email": "<admin-email>",
+  "password": "<admin-password>"
 }
 
 Response:
 {
   "message": "Admin login successful",
   "admin": {
-    "email": "Admin123@gmail.com"
+    "email": "<admin-email>"
   }
 }
 ```
@@ -102,7 +97,7 @@ Get current admin info (requires admin token)
 Response:
 {
   "admin": {
-    "email": "Admin123@gmail.com",
+    "email": "<admin-email>",
     "role": "admin"
   }
 }
@@ -299,9 +294,9 @@ Delete job
 
 #### 1. Login as Admin
 1. Navigate to `/admin-login`
-2. Enter credentials:
-   - Email: Admin123@gmail.com
-   - Password: Admin123
+2. Enter credentials configured in deployment environment variables:
+   - Email: `<ADMIN_EMAIL>`
+   - Password: `<ADMIN_PASSWORD>`
 3. Click "Admin Login"
 4. Redirected to `/admin-dashboard`
 
@@ -417,7 +412,7 @@ Based on provided JSON data:
 
 **Admin Authentication:**
 - ✅ Separate admin login page
-- ✅ Hardcoded credentials (Admin123@gmail.com / Admin123)
+- ✅ Environment-configured credentials (`ADMIN_EMAIL` / `ADMIN_PASSWORD_HASH`)
 - ✅ JWT-based authentication
 - ✅ Separate from user system
 - ✅ HTTP-only cookies

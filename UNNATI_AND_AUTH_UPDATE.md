@@ -323,7 +323,7 @@ Users can create their own goals in UNNATI:
 1. All dependencies already installed (bcrypt, pyjwt, passlib, python-jose)
 2. Environment variable added to `/app/backend/.env`:
    ```
-   JWT_SECRET_KEY="sankalp-secret-key-change-in-production-2025"
+   JWT_SECRET_KEY="<replace-with-strong-random-32+-char-secret>"
    ```
 3. No database migrations needed (MongoDB schema-less)
 

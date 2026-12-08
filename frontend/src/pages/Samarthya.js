@@ -1,17 +1,39 @@
 import { useState, useEffect } from "react";
+import { useNavigate } from "react-router-dom";
 import axios from "axios";
-import { Target, Plus, X, Sparkles, UserCheck, BookOpen, Award, Briefcase } from "lucide-react";
+import {
+  Target,
+  Plus,
+  X,
+  Sparkles,
+  CheckCircle2,
+  AlertTriangle,
+  ArrowRight,
+  Briefcase,
+} from "lucide-react";
+import { toast } from "sonner";
 import { useAuth } from "../context/AuthContext";
+import { API } from "../lib/api";
+import { formatApiError } from "../lib/errors";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Card, CardContent } from "@/components/ui/card";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-
-const BACKEND_URL = process.env.REACT_APP_BACKEND_URL || '';
-const API = `${BACKEND_URL}/api`;
+import { Progress } from "@/components/ui/progress";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
+  PageHeader,
+  StatusBadge,
+  EmptyState,
+} from "@/components/ds";
 
 const Samarthya = () => {
   const { user } = useAuth();
+  const navigate = useNavigate();
   const [selectedSkills, setSelectedSkills] = useState([]);
   const [availableSkills, setAvailableSkills] = useState([]);
   const [newSkill, setNewSkill] = useState("");
@@ -35,589 +57,373 @@ const Samarthya = () => {
 
   const fetchProfile = async () => {
     try {
-      const res = await axios.get(`${API}/samarthya/profile`, { withCredentials: true });
+      const res = await axios.get(`${API}/samarthya/profile`, {
+        withCredentials: true,
+      });
       if (res.data?.profile) {
         setProfile(res.data.profile);
-        // Preload skills if user has them and none currently selected
         if (res.data.profile.skills && res.data.profile.skills.length > 0) {
-          setSelectedSkills(prev => prev.length === 0 ? res.data.profile.skills : prev);
+          setSelectedSkills((prev) =>
+            prev.length === 0 ? res.data.profile.skills : prev
+          );
         }
       }
     } catch (error) {
-      // In guest or fresh user mode, fallback cleanly if not signed in
-      console.log("Profile lookup info:", error.message);
+      // Non-fatal fallback
     }
   };
 
   const loadDemoSkills = () => {
-    const demoSkills = profile?.skills || ["Python", "SQL", "Machine Learning", "Data Visualization", "Git"];
+    const demoSkills = profile?.skills || [
+      "Python",
+      "SQL",
+      "Machine Learning",
+      "Data Visualization",
+      "Git",
+    ];
     setSelectedSkills(demoSkills);
+    toast.success(`Loaded ${demoSkills.length} sample skills.`);
   };
 
   const addSkill = (skill) => {
-    if (skill && !selectedSkills.includes(skill)) {
-      setSelectedSkills([...selectedSkills, skill]);
+    const clean = (skill || "").trim();
+    if (clean && !selectedSkills.includes(clean)) {
+      setSelectedSkills((prev) => [...prev, clean]);
       setNewSkill("");
     }
   };
 
   const removeSkill = (skill) => {
-    setSelectedSkills(selectedSkills.filter(s => s !== skill));
+    setSelectedSkills((prev) => prev.filter((s) => s !== skill));
   };
 
   const handleMatch = async () => {
     if (selectedSkills.length === 0) return;
-    
+
     setLoading(true);
     try {
-      const res = await axios.post(`${API}/samarthya/match`, selectedSkills);
+      const res = await axios.post(`${API}/samarthya/match`, selectedSkills, {
+        withCredentials: true,
+      });
       setMatches(res.data.matches || []);
     } catch (error) {
-      console.error("Error matching skills:", error);
+      toast.error(formatApiError(error, "Unable to match skills right now."));
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   return (
-    <div className="samarthya-page" data-testid="samarthya-page">
-      <div className="page-header">
-        <div className="container">
-          <Target size={48} />
-          <h1 className="page-title" data-testid="page-title">SAMARTHYA</h1>
-          <p className="page-subtitle">Skills-to-Jobs Mapping & Career Readiness</p>
-        </div>
-      </div>
+    <div className="space-y-6" data-testid="samarthya-page">
+      <PageHeader
+        eyebrow="Samarthya • Skill Assessment"
+        title="SAMARTHYA"
+        subtitle="Assess your skill compatibility against real industry roles, highlight strengths, and uncover capability gaps."
+        icon={Target}
+      />
 
-      <div className="container">
-        {/* Guest Demo Profile Card */}
-        {user?.is_guest && profile && (
-          <div className="demo-candidate-card" data-testid="demo-profile-banner">
-            <div className="candidate-card-header">
-              <div className="candidate-badge-row">
-                <span className="demo-pill">
-                  <Sparkles size={14} /> Guest Profile
-                </span>
-                <span className="demo-session-pill">Guest Session</span>
+      {/* Guest Demo Profile Card */}
+      {user?.is_guest && profile && (
+        <div
+          className="surface-card border-[#B7D3CE] bg-[#DCE9E6]/45 p-6"
+          data-testid="demo-profile-banner"
+        >
+          <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-start">
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <StatusBadge variant="teal" icon={Sparkles}>
+                  Guest Profile
+                </StatusBadge>
+                <StatusBadge variant="neutral">Guest Session</StatusBadge>
               </div>
-              <h2 className="candidate-name">{profile.name}</h2>
-              <p className="candidate-sub">
+              <h2 className="mt-2.5 font-display text-xl font-bold text-[#021227]">
+                {profile.name}
+              </h2>
+              <p className="text-sm text-[#667477]">
                 {profile.education?.degree} • {profile.education?.institution}
               </p>
             </div>
 
-            <div className="candidate-stats-grid">
-              <div className="candidate-stat">
-                <span className="stat-label">CGPA</span>
-                <span className="stat-val">{profile.education?.cgpa} / 10</span>
-              </div>
-              <div className="candidate-stat">
-                <span className="stat-label">10th / 12th</span>
-                <span className="stat-val">{profile.education?.marks_10th}% / {profile.education?.marks_12th}%</span>
-              </div>
-              <div className="candidate-stat">
-                <span className="stat-label">Target Domain</span>
-                <span className="stat-val">{profile.target_domain}</span>
-              </div>
-              <div className="candidate-stat">
-                <span className="stat-label">Location</span>
-                <span className="stat-val">{profile.location}</span>
-              </div>
-            </div>
+            <Button
+              onClick={loadDemoSkills}
+              variant="outline"
+              className="border-[#0D7377] bg-white text-[#0D7377] hover:bg-[#DCE9E6]/60"
+              data-testid="btn-load-demo-skills"
+            >
+              <Sparkles className="h-4 w-4 text-[#0D7377]" aria-hidden="true" />
+              <span>Load Sample Skills ({profile.skills?.length || 5})</span>
+            </Button>
+          </div>
 
-            <div className="candidate-footer">
-              <div className="quick-btn-wrap">
-                <Button 
-                  onClick={loadDemoSkills}
-                  variant="outline"
-                  className="load-demo-skills-btn"
-                  data-testid="btn-load-demo-skills"
-                >
-                  <Sparkles size={16} /> Load Sample Skills ({profile.skills?.length || 5})
-                </Button>
-              </div>
-              <p className="demo-note">
-                Testing in guest mode. Any skill additions or edits are kept in your session.
+          <div className="mt-4 grid gap-3 rounded-xl border border-[#B7D3CE] bg-white p-4 sm:grid-cols-2 lg:grid-cols-4">
+            <div>
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-[#667477]">
+                CGPA
+              </span>
+              <p className="mt-0.5 text-sm font-bold text-[#021227] tabular-nums">
+                {profile.education?.gpa} / 10
               </p>
             </div>
+            <div>
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-[#667477]">
+                10th / 12th
+              </span>
+              <p className="mt-0.5 text-sm font-bold text-[#021227] tabular-nums">
+                {profile.education?.marks_10th}% / {profile.education?.marks_12th}%
+              </p>
+            </div>
+            <div>
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-[#667477]">
+                Target Domain
+              </span>
+              <p className="mt-0.5 text-sm font-bold text-[#021227]">
+                {profile.target_domain}
+              </p>
+            </div>
+            <div>
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-[#667477]">
+                Location
+              </span>
+              <p className="mt-0.5 text-sm font-bold text-[#021227]">{profile.location}</p>
+            </div>
           </div>
-        )}
+        </div>
+      )}
 
-        <div className="content-grid">
-          <Card className="skills-card">
-            <CardContent className="card-content">
-              <h2>Your Skills</h2>
-              <p className="subtitle">Add skills you have or want to test</p>
-              
-              <div className="skill-input-section">
-                <Select onValueChange={addSkill} value={newSkill}>
-                  <SelectTrigger data-testid="skill-select">
-                    <SelectValue placeholder="Select a skill" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {availableSkills.map((skill) => (
-                      <SelectItem key={skill.skill_id} value={skill.skill_name}>
-                        {skill.skill_name}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                <div className="or-divider">OR</div>
-                <div className="custom-input">
-                  <Input
-                    value={newSkill}
-                    onChange={(e) => setNewSkill(e.target.value)}
-                    placeholder="Type custom skill..."
-                    data-testid="custom-skill-input"
-                  />
-                  <Button onClick={() => addSkill(newSkill)} data-testid="btn-add-skill">
-                    <Plus size={20} />
-                  </Button>
-                </div>
+      {/* Main Two-Column Grid */}
+      <div className="grid gap-6 lg:grid-cols-12">
+        {/* Left: Skill Inventory */}
+        <aside className="lg:col-span-4">
+          <div className="surface-card sticky top-24 p-6 space-y-5">
+            <div>
+              <h2 className="font-display text-xl font-bold text-[#021227]">
+                Your Skills
+              </h2>
+              <p className="mt-1 text-sm text-[#667477]">
+                Select skills from the catalog or add your own to evaluate job compatibility.
+              </p>
+            </div>
+
+            <div className="space-y-3">
+              <Select onValueChange={addSkill} value="">
+                <SelectTrigger data-testid="skill-select" aria-label="Select a skill">
+                  <SelectValue placeholder="Select a catalog skill..." />
+                </SelectTrigger>
+                <SelectContent>
+                  {availableSkills.map((skill) => (
+                    <SelectItem key={skill.skill_id} value={skill.skill_name}>
+                      {skill.skill_name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+
+              <div className="relative flex items-center py-1">
+                <div className="flex-grow border-t border-[#E1E5E2]" />
+                <span className="px-3 text-[11px] font-semibold uppercase tracking-wider text-[#667477]">
+                  or type custom
+                </span>
+                <div className="flex-grow border-t border-[#E1E5E2]" />
               </div>
 
-              <div className="selected-skills">
-                {selectedSkills.length === 0 ? (
-                  <div className="empty-state">No skills added yet</div>
-                ) : (
-                  selectedSkills.map((skill, idx) => (
-                    <div key={idx} className="skill-chip" data-testid={`skill-chip-${idx}`}>
-                      <span>{skill}</span>
-                      <button onClick={() => removeSkill(skill)} data-testid={`remove-skill-${idx}`}>
-                        <X size={16} />
-                      </button>
-                    </div>
-                  ))
-                )}
-              </div>
-
-              <Button 
-                onClick={handleMatch} 
-                disabled={loading || selectedSkills.length === 0}
-                className="match-btn"
-                data-testid="btn-match"
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  addSkill(newSkill);
+                }}
+                className="flex gap-2"
               >
-                {loading ? 'Matching...' : `Find Matching Jobs (${selectedSkills.length} Skills)`}
-              </Button>
-            </CardContent>
-          </Card>
+                <Input
+                  value={newSkill}
+                  onChange={(e) => setNewSkill(e.target.value)}
+                  placeholder="Type custom skill..."
+                  aria-label="Custom skill name"
+                  data-testid="custom-skill-input"
+                />
+                <Button
+                  type="submit"
+                  variant="outline"
+                  className="border-[#0D7377] text-[#0D7377] hover:bg-[#DCE9E6]/50"
+                  data-testid="btn-add-skill"
+                  aria-label="Add skill"
+                >
+                  <Plus className="h-4 w-4" aria-hidden="true" />
+                </Button>
+              </form>
+            </div>
 
-          <div className="matches-section">
-            <h2>Job Matches</h2>
-            {matches.length === 0 ? (
-              <Card>
-                <CardContent className="empty-matches">
-                  <Target size={48} />
-                  <p>Add your skills and click "Find Matching Jobs" to see opportunities!</p>
-                </CardContent>
-              </Card>
-            ) : (
-              <div className="matches-list">
-                {matches.map((match, idx) => (
-                  <Card key={idx} className="match-card" data-testid={`match-card-${idx}`}>
-                    <CardContent>
-                      <div className="match-header">
-                        <h3>{match.job.job_title}</h3>
-                        <div className="match-percentage">
-                          {match.match_percentage}%
-                        </div>
-                      </div>
-                      <p className="job-category">{match.job.category}</p>
-                      <div className="match-details">
-                        <div className="detail-item">
-                          <span className="label">Salary:</span>
-                          <span className="value">₹{(match.job.avg_salary / 100000).toFixed(1)}L/year</span>
-                        </div>
-                        <div className="detail-item">
-                          <span className="label">Demand:</span>
-                          <span className={`value demand ${match.job.demand_level?.toLowerCase()}`}>
-                            {match.job.demand_level}
+            <div className="min-h-[120px] rounded-xl border border-[#E1E5E2] bg-[#FAF8F3] p-3.5">
+              {selectedSkills.length === 0 ? (
+                <p className="py-6 text-center text-xs text-[#667477]">
+                  No skills added yet.
+                </p>
+              ) : (
+                <div className="flex flex-wrap gap-2">
+                  {selectedSkills.map((skill, idx) => (
+                    <span
+                      key={skill}
+                      data-testid={`skill-chip-${idx}`}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-[#B7D3CE] bg-white px-3 py-1 text-xs font-semibold text-[#021227] shadow-soft"
+                    >
+                      <span>{skill}</span>
+                      <button
+                        type="button"
+                        onClick={() => removeSkill(skill)}
+                        data-testid={`remove-skill-${idx}`}
+                        aria-label={`Remove ${skill}`}
+                        className="rounded-full p-0.5 text-[#667477] hover:bg-[#FCECEB] hover:text-[#A22C28]"
+                      >
+                        <X className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <Button
+              onClick={handleMatch}
+              disabled={loading || selectedSkills.length === 0}
+              className="w-full bg-[#0D7377] text-white hover:bg-[#0A5C60]"
+              data-testid="btn-match"
+            >
+              {loading
+                ? "Analyzing Compatibility..."
+                : `Find Matching Jobs (${selectedSkills.length} Skills)`}
+            </Button>
+          </div>
+        </aside>
+
+        {/* Right: Compatibility Results */}
+        <section className="space-y-4 lg:col-span-8">
+          <div className="flex items-center justify-between">
+            <h2 className="font-display text-2xl font-bold text-[#021227]">
+              Role Compatibility &amp; Skill Gaps
+            </h2>
+            {matches.length > 0 && (
+              <StatusBadge variant="teal">{matches.length} Matches Found</StatusBadge>
+            )}
+          </div>
+
+          {matches.length === 0 ? (
+            <EmptyState
+              icon={Target}
+              title="Ready to analyze your skill compatibility"
+              description='Add your skills on the left and click "Find Matching Jobs" to inspect strengths and missing skills.'
+            />
+          ) : (
+            <div className="space-y-4">
+              {matches.map((match, idx) => {
+                const pct = match.match_percentage || 0;
+                return (
+                  <article
+                    key={match.job.job_id || idx}
+                    data-testid={`match-card-${idx}`}
+                    className="surface-card p-6 space-y-4"
+                  >
+                    <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-start">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <StatusBadge
+                            variant={match.job.demand_level === "High" ? "teal" : "neutral"}
+                          >
+                            {match.job.demand_level} Demand
+                          </StatusBadge>
+                          <span className="text-xs font-medium text-[#667477]">
+                            {match.job.category}
                           </span>
                         </div>
+                        <h3 className="mt-2 font-display text-xl font-bold text-[#021227]">
+                          {match.job.job_title}
+                        </h3>
                       </div>
-                      
-                      <div className="skills-section">
-                        <h4>Matching Skills ({match.matching_skills.length})</h4>
-                        <div className="skills-list">
+
+                      <div className="flex items-center gap-3 sm:text-right">
+                        <div>
+                          <span className="text-[11px] font-semibold uppercase tracking-wider text-[#667477]">
+                            Compatibility
+                          </span>
+                          <p className="font-display text-2xl font-bold text-[#0D7377] tabular-nums">
+                            {pct}%
+                          </p>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Visual Match Bar */}
+                    <div className="space-y-1">
+                      <Progress value={pct} className="h-2" />
+                      <div className="flex items-center justify-between text-xs text-[#667477]">
+                        <span>
+                          Avg. Salary:{" "}
+                          <strong className="text-[#021227] tabular-nums">
+                            ₹{(match.job.avg_salary / 100000).toFixed(1)}L / yr
+                          </strong>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => navigate(`/jigyasa/job/${match.job.job_id}`)}
+                          className="inline-flex items-center gap-1 font-semibold text-[#0D7377] hover:underline"
+                        >
+                          <Briefcase className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Role Details</span>
+                          <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Strengths & Gaps */}
+                    <div className="grid gap-4 border-t border-[#E1E5E2] pt-4 sm:grid-cols-2">
+                      <div className="rounded-xl border border-[#B7D3CE] bg-[#DCE9E6]/55 p-4">
+                        <h4 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[#0D7377]">
+                          <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Strengths ({match.matching_skills.length})</span>
+                        </h4>
+                        <div className="mt-2.5 flex flex-wrap gap-1.5">
                           {match.matching_skills.map((skill, sidx) => (
-                            <span key={sidx} className="badge badge-success">{skill}</span>
+                            <StatusBadge key={sidx} variant="teal">
+                              {skill}
+                            </StatusBadge>
                           ))}
                         </div>
                       </div>
 
-                      {match.missing_skills.length > 0 && (
-                        <div className="skills-section">
-                          <h4>Skills Gap ({match.skill_gap_count})</h4>
-                          <div className="skills-list">
-                            {match.missing_skills.map((skill, sidx) => (
-                              <span key={sidx} className="badge badge-warning">{skill}</span>
-                            ))}
-                          </div>
-                          <p className="gap-note">Learn these skills to improve your match!</p>
-                        </div>
-                      )}
-                    </CardContent>
-                  </Card>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
+                      <div className="rounded-xl border border-[#F2D59B] bg-[#FEF6E6]/75 p-4">
+                        <h4 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[#9A5B13]">
+                          <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>
+                            {match.missing_skills.length > 0
+                              ? `Missing Skills (${match.skill_gap_count})`
+                              : "All Required Skills Met"}
+                          </span>
+                        </h4>
+                        {match.missing_skills.length > 0 ? (
+                          <>
+                            <div className="mt-2.5 flex flex-wrap gap-1.5">
+                              {match.missing_skills.map((skill, sidx) => (
+                                <StatusBadge key={sidx} variant="warning">
+                                  {skill}
+                                </StatusBadge>
+                              ))}
+                            </div>
+                            <p className="mt-2 text-xs text-[#7D490E]">
+                              Learn these skills to improve your role readiness.
+                            </p>
+                          </>
+                        ) : (
+                          <p className="mt-2 text-xs text-[#0D7377]">
+                            Your current skill set covers all listed requirements for this role.
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </section>
       </div>
-
-      <style jsx>{`
-        .samarthya-page {
-          min-height: 100vh;
-          padding-bottom: 3rem;
-          background: #f8fafc;
-        }
-
-        .page-header {
-          background: linear-gradient(135deg, #f093fb 0%, #f5576c 100%);
-          color: white;
-          padding: 3rem 2rem;
-          text-align: center;
-        }
-
-        .page-title {
-          font-size: 2.5rem;
-          font-weight: 700;
-          margin: 1rem 0 0.5rem;
-        }
-
-        .page-subtitle {
-          font-size: 1.125rem;
-          opacity: 0.9;
-        }
-
-        .container {
-          max-width: 1400px;
-          margin: 0 auto;
-          padding: 2rem;
-        }
-
-        .demo-candidate-card {
-          background: white;
-          border-radius: 14px;
-          padding: 1.5rem 2rem;
-          margin-bottom: 2rem;
-          border: 1px solid #fed7aa;
-          box-shadow: 0 4px 20px rgba(249, 115, 22, 0.08);
-        }
-
-        .candidate-badge-row {
-          display: flex;
-          gap: 0.5rem;
-          margin-bottom: 0.5rem;
-        }
-
-        .demo-pill {
-          display: inline-flex;
-          align-items: center;
-          gap: 0.35rem;
-          background: #ffedd5;
-          color: #c2410c;
-          font-size: 0.78rem;
-          font-weight: 700;
-          padding: 0.25rem 0.65rem;
-          border-radius: 9999px;
-        }
-
-        .demo-session-pill {
-          background: #f1f5f9;
-          color: #475569;
-          font-size: 0.78rem;
-          font-weight: 600;
-          padding: 0.25rem 0.65rem;
-          border-radius: 9999px;
-        }
-
-        .candidate-name {
-          font-size: 1.35rem;
-          font-weight: 700;
-          color: #1e293b;
-          margin-bottom: 0.2rem;
-        }
-
-        .candidate-sub {
-          color: #64748b;
-          font-size: 0.92rem;
-        }
-
-        .candidate-stats-grid {
-          display: grid;
-          grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
-          gap: 1rem;
-          margin: 1.25rem 0;
-          padding: 1rem;
-          background: #f8fafc;
-          border-radius: 10px;
-          border: 1px solid #e2e8f0;
-        }
-
-        .candidate-stat {
-          display: flex;
-          flex-direction: column;
-          gap: 0.2rem;
-        }
-
-        .stat-label {
-          font-size: 0.78rem;
-          color: #64748b;
-          text-transform: uppercase;
-          font-weight: 600;
-        }
-
-        .stat-val {
-          font-size: 1rem;
-          font-weight: 700;
-          color: #0f172a;
-        }
-
-        .candidate-footer {
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          flex-wrap: wrap;
-          gap: 1rem;
-        }
-
-        .load-demo-skills-btn {
-          border-color: #f97316;
-          color: #ea580c;
-          font-weight: 600;
-          display: inline-flex;
-          align-items: center;
-          gap: 0.5rem;
-        }
-
-        .load-demo-skills-btn:hover {
-          background: #fff7ed;
-          color: #c2410c;
-        }
-
-        .demo-note {
-          font-size: 0.82rem;
-          color: #64748b;
-          font-style: italic;
-        }
-
-        .content-grid {
-          display: grid;
-          grid-template-columns: 1fr 2fr;
-          gap: 2rem;
-        }
-
-        .skills-card {
-          position: sticky;
-          top: 100px;
-          height: fit-content;
-        }
-
-        .card-content {
-          padding: 2rem;
-        }
-
-        .card-content h2 {
-          font-size: 1.5rem;
-          margin-bottom: 0.5rem;
-        }
-
-        .subtitle {
-          color: #6b7280;
-          margin-bottom: 1.5rem;
-        }
-
-        .skill-input-section {
-          margin-bottom: 1.5rem;
-        }
-
-        .or-divider {
-          text-align: center;
-          margin: 1rem 0;
-          color: #6b7280;
-          font-weight: 600;
-        }
-
-        .custom-input {
-          display: flex;
-          gap: 0.5rem;
-        }
-
-        .selected-skills {
-          min-height: 150px;
-          padding: 1rem;
-          background: #f5f7fa;
-          border-radius: 8px;
-          margin-bottom: 1.5rem;
-          display: flex;
-          flex-wrap: wrap;
-          gap: 0.5rem;
-          align-content: flex-start;
-        }
-
-        .empty-state {
-          width: 100%;
-          text-align: center;
-          padding: 2rem;
-          color: #6b7280;
-        }
-
-        .skill-chip {
-          display: inline-flex;
-          align-items: center;
-          gap: 0.5rem;
-          padding: 0.5rem 1rem;
-          background: white;
-          border: 2px solid #667eea;
-          border-radius: 50px;
-          color: #667eea;
-          font-weight: 600;
-        }
-
-        .skill-chip button {
-          background: none;
-          border: none;
-          cursor: pointer;
-          display: flex;
-          align-items: center;
-          color: #667eea;
-          transition: color 0.2s;
-        }
-
-        .skill-chip button:hover {
-          color: #f5576c;
-        }
-
-        .match-btn {
-          width: 100%;
-        }
-
-        .matches-section h2 {
-          font-size: 1.75rem;
-          margin-bottom: 1.5rem;
-        }
-
-        .empty-matches {
-          text-align: center;
-          padding: 3rem;
-          color: #6b7280;
-        }
-
-        .matches-list {
-          display: flex;
-          flex-direction: column;
-          gap: 1.5rem;
-        }
-
-        .match-card {
-          border-left: 4px solid #f093fb;
-        }
-
-        .match-header {
-          display: flex;
-          justify-content: space-between;
-          align-items: flex-start;
-          margin-bottom: 0.5rem;
-        }
-
-        .match-header h3 {
-          font-size: 1.25rem;
-          color: #1a1a2e;
-        }
-
-        .match-percentage {
-          background: linear-gradient(135deg, #f093fb 0%, #f5576c 100%);
-          color: white;
-          padding: 0.5rem 1rem;
-          border-radius: 50px;
-          font-weight: 700;
-        }
-
-        .job-category {
-          color: #6b7280;
-          margin-bottom: 1rem;
-        }
-
-        .match-details {
-          display: flex;
-          gap: 2rem;
-          margin-bottom: 1.5rem;
-          padding: 1rem;
-          background: #f5f7fa;
-          border-radius: 8px;
-        }
-
-        .detail-item {
-          display: flex;
-          flex-direction: column;
-          gap: 0.25rem;
-        }
-
-        .detail-item .label {
-          font-size: 0.875rem;
-          color: #6b7280;
-        }
-
-        .detail-item .value {
-          font-weight: 700;
-          color: #1a1a2e;
-        }
-
-        .demand.high {
-          color: #10b981;
-        }
-
-        .skills-section {
-          margin-top: 1.5rem;
-        }
-
-        .skills-section h4 {
-          font-size: 1rem;
-          margin-bottom: 0.75rem;
-          color: #667eea;
-        }
-
-        .skills-list {
-          display: flex;
-          flex-wrap: wrap;
-          gap: 0.5rem;
-        }
-
-        .badge {
-          padding: 0.35rem 0.75rem;
-          border-radius: 6px;
-          font-size: 0.875rem;
-          font-weight: 500;
-        }
-
-        .badge-success {
-          background: #dcfce7;
-          color: #15803d;
-        }
-
-        .badge-warning {
-          background: #fef3c7;
-          color: #b45309;
-        }
-
-        .gap-note {
-          margin-top: 0.75rem;
-          font-size: 0.875rem;
-          color: #6b7280;
-          font-style: italic;
-        }
-
-        @media (max-width: 968px) {
-          .content-grid {
-            grid-template-columns: 1fr;
-          }
-
-          .skills-card {
-            position: relative;
-            top: 0;
-          }
-        }
-      `}</style>
     </div>
   );
 };

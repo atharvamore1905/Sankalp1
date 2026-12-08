@@ -1,38 +1,75 @@
-import { useState, useEffect } from 'react';
-import { useAuth } from '../context/AuthContext';
-import { useNavigate } from 'react-router-dom';
-import axios from 'axios';
-import { TrendingUp, Plus, Calendar, Target, CheckCircle2, Circle, Clock, Edit, Trash2, Sparkles } from 'lucide-react';
-import { Button } from '@/components/ui/button';
-import { Card, CardContent } from '@/components/ui/card';
-import { Progress } from '@/components/ui/progress';
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
-import { Input } from '@/components/ui/input';
-import { Textarea } from '@/components/ui/textarea';
-import { Label } from '@/components/ui/label';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-
-const BACKEND_URL = process.env.REACT_APP_BACKEND_URL || '';
-const API = `${BACKEND_URL}/api`;
+import { useState, useEffect, useMemo } from "react";
+import { useAuth } from "../context/AuthContext";
+import { useNavigate } from "react-router-dom";
+import axios from "axios";
+import {
+  TrendingUp,
+  Plus,
+  Calendar,
+  Target,
+  CheckCircle2,
+  Circle,
+  Clock,
+  Edit,
+  Trash2,
+} from "lucide-react";
+import { toast } from "sonner";
+import { API } from "../lib/api";
+import { formatApiError } from "../lib/errors";
+import { Button } from "@/components/ui/button";
+import { Progress } from "@/components/ui/progress";
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
+  PageHeader,
+  StatCard,
+  StatusBadge,
+  GuestBanner,
+  LoadingState,
+  EmptyState,
+} from "@/components/ds";
+import { cn } from "@/lib/utils";
 
 const Unnati = () => {
   const { user } = useAuth();
   const navigate = useNavigate();
   const [progressData, setProgressData] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [statusFilter, setStatusFilter] = useState("all");
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editDialogOpen, setEditDialogOpen] = useState(false);
   const [selectedItem, setSelectedItem] = useState(null);
   const [newGoal, setNewGoal] = useState({
-    title: '',
-    description: '',
-    start_date: '',
-    due_date: ''
+    title: "",
+    description: "",
+    start_date: "",
+    due_date: "",
+  });
+  const [editGoal, setEditGoal] = useState({
+    title: "",
+    description: "",
+    start_date: "",
+    due_date: "",
   });
 
   useEffect(() => {
     if (!user) {
-      navigate('/signin');
+      navigate("/signin");
       return;
     }
     fetchProgress();
@@ -41,662 +78,561 @@ const Unnati = () => {
   const fetchProgress = async () => {
     setLoading(true);
     try {
-      const res = await axios.get(`${API}/unnati/${user.id}`, { withCredentials: true });
+      const res = await axios.get(`${API}/unnati/${user.id}`, {
+        withCredentials: true,
+      });
       setProgressData(res.data);
     } catch (error) {
-      console.error('Error fetching progress:', error);
+      toast.error(formatApiError(error, "Unable to load your progress items."));
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
-  const handleAddGoal = async () => {
+  const toIsoOrUndefined = (dateStr) => {
+    if (!dateStr || !dateStr.trim()) return undefined;
+    return `${dateStr}T00:00:00Z`;
+  };
+
+  const handleAddGoal = async (e) => {
+    e?.preventDefault();
+    if (!newGoal.title.trim()) {
+      toast.error("Please enter a goal title.");
+      return;
+    }
     try {
-      await axios.post(`${API}/unnati/${user.id}/add-goal`, newGoal, { withCredentials: true });
-      setNewGoal({ title: '', description: '', start_date: '', due_date: '' });
+      await axios.post(
+        `${API}/unnati/${user.id}/add-goal`,
+        {
+          title: newGoal.title.trim(),
+          description: newGoal.description.trim(),
+          start_date: toIsoOrUndefined(newGoal.start_date),
+          due_date: toIsoOrUndefined(newGoal.due_date),
+        },
+        { withCredentials: true }
+      );
+      setNewGoal({ title: "", description: "", start_date: "", due_date: "" });
       setDialogOpen(false);
+      toast.success("Goal created.");
       fetchProgress();
     } catch (error) {
-      console.error('Error adding goal:', error);
+      toast.error(formatApiError(error, "Failed to create goal."));
+    }
+  };
+
+  const openEditModal = (item) => {
+    setSelectedItem(item);
+    setEditGoal({
+      title: item.title || "",
+      description: item.description || "",
+      start_date: item.start_date ? String(item.start_date).slice(0, 10) : "",
+      due_date: item.due_date ? String(item.due_date).slice(0, 10) : "",
+    });
+    setEditDialogOpen(true);
+  };
+
+  const handleSaveEditGoal = async (e) => {
+    e?.preventDefault();
+    if (!selectedItem || !editGoal.title.trim()) return;
+    try {
+      await axios.post(
+        `${API}/unnati/${user.id}/update-goal?goal_id=${encodeURIComponent(selectedItem.id)}`,
+        {
+          title: editGoal.title.trim(),
+          description: editGoal.description.trim(),
+          start_date: toIsoOrUndefined(editGoal.start_date),
+          due_date: toIsoOrUndefined(editGoal.due_date),
+        },
+        { withCredentials: true }
+      );
+      setEditDialogOpen(false);
+      setSelectedItem(null);
+      toast.success("Goal updated.");
+      fetchProgress();
+    } catch (error) {
+      toast.error(formatApiError(error, "Failed to update goal."));
     }
   };
 
   const handleUpdateProgress = async (itemId, status, percent) => {
     try {
-      await axios.post(`${API}/unnati/${user.id}/update`, {
-        item_id: itemId,
-        status: status,
-        percent_complete: percent
-      }, { withCredentials: true });
+      await axios.post(
+        `${API}/unnati/${user.id}/update`,
+        {
+          item_id: itemId,
+          status,
+          percent_complete: percent,
+        },
+        { withCredentials: true }
+      );
       fetchProgress();
     } catch (error) {
-      console.error('Error updating progress:', error);
+      toast.error(formatApiError(error, "Failed to update progress."));
     }
   };
 
   const handleDeleteGoal = async (goalId) => {
-    if (!window.confirm('Are you sure you want to delete this goal?')) return;
+    if (!window.confirm("Are you sure you want to delete this goal?")) return;
     try {
-      await axios.delete(`${API}/unnati/${user.id}/delete-goal/${goalId}`, { withCredentials: true });
+      await axios.delete(`${API}/unnati/${user.id}/delete-goal/${goalId}`, {
+        withCredentials: true,
+      });
+      toast.success("Goal deleted.");
       fetchProgress();
     } catch (error) {
-      console.error('Error deleting goal:', error);
+      toast.error(formatApiError(error, "Failed to delete goal."));
     }
   };
 
   const getStatusIcon = (status) => {
     switch (status) {
-      case 'completed': return <CheckCircle2 size={20} color="#10b981" />;
-      case 'in_progress': return <Clock size={20} color="#f59e0b" />;
-      default: return <Circle size={20} color="#6b7280" />;
+      case "completed":
+        return <CheckCircle2 className="h-5 w-5 text-[#0D7377]" aria-hidden="true" />;
+      case "in_progress":
+        return <Clock className="h-5 w-5 text-[#021227]" aria-hidden="true" />;
+      default:
+        return <Circle className="h-5 w-5 text-[#667477]" aria-hidden="true" />;
     }
   };
 
-  if (loading) return <div className="loading">Loading progress...</div>;
+  const filteredItems = useMemo(() => {
+    const all = progressData?.items || [];
+    if (statusFilter === "all") return all;
+    return all.filter((item) => item.status === statusFilter);
+  }, [progressData, statusFilter]);
+
+  const completionRate = progressData?.stats?.completion_rate || 0;
+
+  if (loading) {
+    return (
+      <div className="space-y-6">
+        <PageHeader
+          eyebrow="Unnati • Progress Tracker"
+          title="UNNATI"
+          subtitle="Track milestones, imported roadmaps, and upcoming career deadlines."
+          icon={TrendingUp}
+        />
+        <LoadingState cards={4} columns={2} label="Loading progress tracker" />
+      </div>
+    );
+  }
 
   return (
-    <div className="unnati-page" data-testid="unnati-page">
-      <div className="page-header">
-        <div className="container">
-          <TrendingUp size={48} />
-          <h1 className="page-title" data-testid="page-title">UNNATI</h1>
-          <p className="page-subtitle">Track Your Progress & Achieve Your Goals</p>
-        </div>
-      </div>
+    <div className="space-y-6" data-testid="unnati-page">
+      <PageHeader
+        eyebrow="Unnati • Progress Tracker"
+        title="UNNATI"
+        subtitle="Track milestones, imported roadmap modules, and custom career goals over time."
+        icon={TrendingUp}
+        actions={
+          <>
+            <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
+              <DialogTrigger asChild>
+                <Button
+                  className="bg-[#0D7377] font-semibold text-white hover:bg-[#0A5C60]"
+                  data-testid="btn-add-goal"
+                >
+                  <Plus className="h-4 w-4" aria-hidden="true" />
+                  <span>Add Custom Goal</span>
+                </Button>
+              </DialogTrigger>
+              <DialogContent>
+                <DialogHeader>
+                  <DialogTitle className="font-display text-xl text-[#021227]">
+                    Create Custom Goal
+                  </DialogTitle>
+                </DialogHeader>
+                <form onSubmit={handleAddGoal} className="space-y-4 pt-2">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="title">Goal Title</Label>
+                    <Input
+                      id="title"
+                      value={newGoal.title}
+                      onChange={(e) => setNewGoal({ ...newGoal, title: e.target.value })}
+                      placeholder="e.g., Complete SQL Analytics Project"
+                      required
+                      data-testid="input-goal-title"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="description">Description</Label>
+                    <Textarea
+                      id="description"
+                      value={newGoal.description}
+                      onChange={(e) => setNewGoal({ ...newGoal, description: e.target.value })}
+                      rows={3}
+                      placeholder="Key deliverables or learning focus..."
+                      data-testid="input-goal-description"
+                    />
+                  </div>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div className="space-y-1.5">
+                      <Label htmlFor="start_date">Start Date</Label>
+                      <Input
+                        id="start_date"
+                        type="date"
+                        value={newGoal.start_date}
+                        onChange={(e) => setNewGoal({ ...newGoal, start_date: e.target.value })}
+                        data-testid="input-start-date"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label htmlFor="due_date">Due Date</Label>
+                      <Input
+                        id="due_date"
+                        type="date"
+                        value={newGoal.due_date}
+                        onChange={(e) => setNewGoal({ ...newGoal, due_date: e.target.value })}
+                        data-testid="input-due-date"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex justify-end gap-2 pt-2">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      onClick={() => setDialogOpen(false)}
+                    >
+                      Cancel
+                    </Button>
+                    <Button
+                      type="submit"
+                      className="bg-[#0D7377] text-white hover:bg-[#0A5C60]"
+                      data-testid="btn-submit-goal"
+                    >
+                      Create Goal
+                    </Button>
+                  </div>
+                </form>
+              </DialogContent>
+            </Dialog>
 
-      <div className="container">
-        {user?.is_guest && (
-          <div className="unnati-demo-banner" data-testid="unnati-demo-banner">
-            <div className="unnati-demo-icon">
-              <Sparkles size={20} color="#b45309" />
-            </div>
-            <div className="unnati-demo-text">
-              <strong>Guest Mode:</strong> You are exploring Unnati as a Guest User. You can update goal statuses, complete milestones, create custom goals, or import Margadarshak roadmaps. Changes reflect live in this session.
-            </div>
             <Button
               variant="outline"
-              onClick={() => navigate('/signup')}
-              className="unnati-demo-btn"
-              data-testid="btn-unnati-signup"
+              onClick={() => navigate("/margadarshak")}
+              className="border-[#021227] bg-white text-[#021227] hover:border-[#0D7377] hover:bg-[#DCE9E6]/50 hover:text-[#0D7377]"
+              data-testid="btn-import-roadmap"
             >
-              Sign Up to Save
+              <Calendar className="h-4 w-4" aria-hidden="true" />
+              <span>Import from Roadmap</span>
             </Button>
+          </>
+        }
+      />
+
+      {user?.is_guest && (
+        <GuestBanner
+          testId="unnati-demo-banner"
+          ctaTestId="btn-unnati-signup"
+          title="Guest Mode Progress Sandbox"
+          description="Update milestone statuses, create custom goals, or import roadmaps from Margadarshak. Changes reflect live in this session."
+          onSignup={() => navigate("/signup")}
+        />
+      )}
+
+      {/* Stats Grid */}
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <StatCard
+          label="Completed"
+          value={progressData?.stats?.completed || 0}
+          hint="Finished milestones"
+          icon={CheckCircle2}
+          tone="teal"
+          valueTestId="completed-count"
+        />
+        <StatCard
+          label="In Progress"
+          value={progressData?.stats?.in_progress || 0}
+          hint="Currently active"
+          icon={Clock}
+          tone="navy"
+          valueTestId="inprogress-count"
+        />
+        <StatCard
+          label="Total Goals"
+          value={progressData?.stats?.total || 0}
+          hint="Imported & custom goals"
+          icon={Target}
+          tone="teal"
+          valueTestId="total-count"
+        />
+
+        {/* Completion Ring Card */}
+        <div className="surface-card flex items-center gap-4 p-5">
+          <div className="h-14 w-14 shrink-0">
+            <svg viewBox="0 0 100 100" className="h-full w-full" aria-hidden="true">
+              <circle cx="50" cy="50" r="42" fill="none" stroke="#DCE9E6" strokeWidth="10" />
+              <circle
+                cx="50"
+                cy="50"
+                r="42"
+                fill="none"
+                stroke="#0D7377"
+                strokeWidth="10"
+                strokeDasharray={`${completionRate * 2.639} 264`}
+                strokeLinecap="round"
+                transform="rotate(-90 50 50)"
+              />
+            </svg>
           </div>
-        )}
-
-        {/* Stats Dashboard */}
-        <div className="stats-grid">
-          <Card className="stat-card">
-            <CardContent className="stat-content">
-              <div className="stat-icon" style={{ background: 'rgba(16, 185, 129, 0.1)' }}>
-                <CheckCircle2 size={28} color="#10b981" />
-              </div>
-              <div className="stat-info">
-                <h3 data-testid="completed-count">{progressData?.stats?.completed || 0}</h3>
-                <p>Completed</p>
-              </div>
-            </CardContent>
-          </Card>
-
-          <Card className="stat-card">
-            <CardContent className="stat-content">
-              <div className="stat-icon" style={{ background: 'rgba(245, 158, 11, 0.1)' }}>
-                <Clock size={28} color="#f59e0b" />
-              </div>
-              <div className="stat-info">
-                <h3 data-testid="inprogress-count">{progressData?.stats?.in_progress || 0}</h3>
-                <p>In Progress</p>
-              </div>
-            </CardContent>
-          </Card>
-
-          <Card className="stat-card">
-            <CardContent className="stat-content">
-              <div className="stat-icon" style={{ background: 'rgba(102, 126, 234, 0.1)' }}>
-                <Target size={28} color="#667eea" />
-              </div>
-              <div className="stat-info">
-                <h3 data-testid="total-count">{progressData?.stats?.total || 0}</h3>
-                <p>Total Goals</p>
-              </div>
-            </CardContent>
-          </Card>
-
-          <Card className="stat-card">
-            <CardContent className="stat-content">
-              <div className="circular-progress">
-                <svg viewBox="0 0 100 100">
-                  <circle cx="50" cy="50" r="45" fill="none" stroke="#e8ecf1" strokeWidth="8" />
-                  <circle 
-                    cx="50" 
-                    cy="50" 
-                    r="45" 
-                    fill="none" 
-                    stroke="#667eea" 
-                    strokeWidth="8"
-                    strokeDasharray={`${(progressData?.stats?.completion_rate || 0) * 2.827} 283`}
-                    strokeLinecap="round"
-                    transform="rotate(-90 50 50)"
-                  />
-                  <text x="50" y="50" textAnchor="middle" dy="7" fontSize="20" fontWeight="700" fill="#1a1a2e">
-                    {progressData?.stats?.completion_rate || 0}%
-                  </text>
-                </svg>
-              </div>
-              <p>Completion Rate</p>
-            </CardContent>
-          </Card>
-        </div>
-
-        {/* Action Buttons */}
-        <div className="actions-bar">
-          <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
-            <DialogTrigger asChild>
-              <Button data-testid="btn-add-goal">
-                <Plus size={20} />
-                Add Custom Goal
-              </Button>
-            </DialogTrigger>
-            <DialogContent>
-              <DialogHeader>
-                <DialogTitle>Create Custom Goal</DialogTitle>
-              </DialogHeader>
-              <div className="dialog-form">
-                <div className="form-group">
-                  <Label htmlFor="title">Goal Title</Label>
-                  <Input
-                    id="title"
-                    value={newGoal.title}
-                    onChange={(e) => setNewGoal({...newGoal, title: e.target.value})}
-                    data-testid="input-goal-title"
-                  />
-                </div>
-                <div className="form-group">
-                  <Label htmlFor="description">Description</Label>
-                  <Textarea
-                    id="description"
-                    value={newGoal.description}
-                    onChange={(e) => setNewGoal({...newGoal, description: e.target.value})}
-                    rows={3}
-                    data-testid="input-goal-description"
-                  />
-                </div>
-                <div className="form-row">
-                  <div className="form-group">
-                    <Label htmlFor="start_date">Start Date</Label>
-                    <Input
-                      id="start_date"
-                      type="date"
-                      value={newGoal.start_date}
-                      onChange={(e) => setNewGoal({...newGoal, start_date: e.target.value})}
-                      data-testid="input-start-date"
-                    />
-                  </div>
-                  <div className="form-group">
-                    <Label htmlFor="due_date">Due Date</Label>
-                    <Input
-                      id="due_date"
-                      type="date"
-                      value={newGoal.due_date}
-                      onChange={(e) => setNewGoal({...newGoal, due_date: e.target.value})}
-                      data-testid="input-due-date"
-                    />
-                  </div>
-                </div>
-                <Button onClick={handleAddGoal} data-testid="btn-submit-goal">Create Goal</Button>
-              </div>
-            </DialogContent>
-          </Dialog>
-
-          <Button 
-            variant="secondary" 
-            onClick={() => navigate('/margadarshak')}
-            data-testid="btn-import-roadmap"
-          >
-            <Calendar size={20} />
-            Import from Roadmap
-          </Button>
-        </div>
-
-        {/* Upcoming Deadlines */}
-        {progressData?.upcoming_deadlines && progressData.upcoming_deadlines.length > 0 && (
-          <Card className="deadlines-card">
-            <CardContent>
-              <h2>Upcoming Deadlines</h2>
-              <div className="deadlines-list">
-                {progressData.upcoming_deadlines.map((item, idx) => (
-                  <div key={idx} className="deadline-item" data-testid={`deadline-${idx}`}>
-                    <div className="deadline-icon">
-                      <Calendar size={18} />
-                    </div>
-                    <div className="deadline-content">
-                      <h4>{item.title}</h4>
-                      <span className="deadline-date">
-                        Due: {new Date(item.due_date).toLocaleDateString()}
-                      </span>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </CardContent>
-          </Card>
-        )}
-
-        {/* Progress Items */}
-        <div className="progress-section">
-          <h2>Your Progress</h2>
-          {progressData?.items && progressData.items.length === 0 ? (
-            <Card>
-              <CardContent className="empty-state">
-                <Target size={48} />
-                <p>No goals yet. Create your first goal or import from roadmap!</p>
-              </CardContent>
-            </Card>
-          ) : (
-            <div className="progress-list">
-              {progressData?.items?.map((item, idx) => (
-                <Card key={idx} className="progress-item" data-testid={`progress-item-${idx}`}>
-                  <CardContent className="progress-content">
-                    <div className="progress-header">
-                      <div className="progress-title-section">
-                        {getStatusIcon(item.status)}
-                        <div>
-                          <h3>{item.title}</h3>
-                          <span className="item-type">{item.type.replace('_', ' ')}</span>
-                        </div>
-                      </div>
-                      <div className="progress-actions">
-                        {item.type === 'custom_goal' && (
-                          <>
-                            <Button 
-                              variant="ghost" 
-                              size="sm"
-                              onClick={() => {
-                                setSelectedItem(item);
-                                setEditDialogOpen(true);
-                              }}
-                              data-testid={`btn-edit-${idx}`}
-                            >
-                              <Edit size={16} />
-                            </Button>
-                            <Button 
-                              variant="ghost" 
-                              size="sm"
-                              onClick={() => handleDeleteGoal(item.id)}
-                              data-testid={`btn-delete-${idx}`}
-                            >
-                              <Trash2 size={16} color="#ef4444" />
-                            </Button>
-                          </>
-                        )}
-                      </div>
-                    </div>
-
-                    {item.description && <p className="item-description">{item.description}</p>}
-
-                    <div className="progress-bar-section">
-                      <Progress value={item.percent_complete} />
-                      <span>{item.percent_complete}%</span>
-                    </div>
-
-                    <div className="progress-controls">
-                      <Select 
-                        value={item.status} 
-                        onValueChange={(value) => handleUpdateProgress(item.id, value, item.percent_complete)}
-                      >
-                        <SelectTrigger className="status-select" data-testid={`status-select-${idx}`}>
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="not_started">Not Started</SelectItem>
-                          <SelectItem value="in_progress">In Progress</SelectItem>
-                          <SelectItem value="completed">Completed</SelectItem>
-                        </SelectContent>
-                      </Select>
-
-                      <Select 
-                        value={item.percent_complete.toString()} 
-                        onValueChange={(value) => handleUpdateProgress(item.id, item.status, parseFloat(value))}
-                      >
-                        <SelectTrigger className="percent-select" data-testid={`percent-select-${idx}`}>
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          {[0, 25, 50, 75, 100].map(val => (
-                            <SelectItem key={val} value={val.toString()}>{val}%</SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </div>
-
-                    {item.due_date && (
-                      <div className="item-footer">
-                        <Calendar size={14} />
-                        <span>Due: {new Date(item.due_date).toLocaleDateString()}</span>
-                      </div>
-                    )}
-                  </CardContent>
-                </Card>
-              ))}
-            </div>
-          )}
+          <div>
+            <p className="text-xs font-semibold uppercase tracking-[0.08em] text-[#667477]">
+              Completion Rate
+            </p>
+            <p className="mt-0.5 font-display text-2xl font-bold text-[#021227] tabular-nums">
+              {completionRate}%
+            </p>
+            <p className="text-xs text-[#667477]">Overall progress</p>
+          </div>
         </div>
       </div>
 
-      <style jsx>{`
-        .unnati-page {
-          min-height: 100vh;
-          background: #f5f7fa;
-          padding-bottom: 3rem;
-        }
+      {/* Upcoming Deadlines */}
+      {progressData?.upcoming_deadlines && progressData.upcoming_deadlines.length > 0 && (
+        <section className="surface-card p-6">
+          <h2 className="font-display text-xl font-bold text-[#021227]">
+            Upcoming Deadlines
+          </h2>
+          <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {progressData.upcoming_deadlines.map((item, idx) => (
+              <div
+                key={item.id || idx}
+                data-testid={`deadline-${idx}`}
+                className="flex items-start gap-3 rounded-xl border border-[#E1E5E2] bg-[#FAF8F3] p-4"
+              >
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#DCE9E6] text-[#0D7377]">
+                  <Calendar className="h-4 w-4" aria-hidden="true" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="truncate font-sans text-sm font-semibold text-[#021227]">
+                    {item.title}
+                  </h3>
+                  <p className="mt-0.5 text-xs text-[#667477] tabular-nums">
+                    Due: {new Date(item.due_date).toLocaleDateString()}
+                  </p>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
-        .page-header {
-          background: linear-gradient(135deg, #43e97b 0%, #38f9d7 100%);
-          color: white;
-          padding: 3rem 2rem;
-          text-align: center;
-        }
+      {/* Progress Timeline & Milestones */}
+      <section className="space-y-4">
+        <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+          <h2 className="font-display text-2xl font-bold text-[#021227]">
+            Development Milestones
+          </h2>
 
-        .page-title {
-          font-size: 2.5rem;
-          font-weight: 700;
-          margin: 1rem 0 0.5rem;
-        }
+          <div className="flex flex-wrap gap-1.5" role="group" aria-label="Filter milestones">
+            {[
+              { id: "all", label: "All" },
+              { id: "in_progress", label: "In Progress" },
+              { id: "not_started", label: "Not Started" },
+              { id: "completed", label: "Completed" },
+            ].map((f) => (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => setStatusFilter(f.id)}
+                className={cn(
+                  "rounded-full border px-3.5 py-1.5 text-xs font-semibold transition-colors",
+                  statusFilter === f.id
+                    ? "border-[#0D7377] bg-[#0D7377] text-white"
+                    : "border-[#E1E5E2] bg-white text-[#021227] hover:border-[#B7D3CE] hover:bg-[#DCE9E6]/60 hover:text-[#0D7377]"
+                )}
+              >
+                {f.label}
+              </button>
+            ))}
+          </div>
+        </div>
 
-        .page-subtitle {
-          font-size: 1.125rem;
-          opacity: 0.9;
-        }
+        {filteredItems.length === 0 ? (
+          <EmptyState
+            icon={Target}
+            title={
+              progressData?.items?.length === 0
+                ? "No milestones tracked yet"
+                : "No milestones match this filter"
+            }
+            description="Create a custom goal or import a structured 4-stage roadmap from Margadarshak."
+          />
+        ) : (
+          <div className="space-y-4">
+            {filteredItems.map((item, idx) => (
+              <article
+                key={item.id || idx}
+                data-testid={`progress-item-${idx}`}
+                className="surface-card p-5 sm:p-6 space-y-4"
+              >
+                <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-start">
+                  <div className="flex items-start gap-3">
+                    <div className="mt-0.5 shrink-0">{getStatusIcon(item.status)}</div>
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="font-display text-lg font-bold text-[#021227]">
+                          {item.title}
+                        </h3>
+                        <StatusBadge variant="neutral">
+                          {String(item.type || "goal").replace("_", " ")}
+                        </StatusBadge>
+                      </div>
+                      {item.description && (
+                        <p className="mt-1 text-sm text-[#667477]">{item.description}</p>
+                      )}
+                    </div>
+                  </div>
 
-        .container {
-          max-width: 1400px;
-          margin: 0 auto;
-          padding: 2rem;
-        }
+                  {item.type === "custom_goal" && (
+                    <div className="flex shrink-0 items-center gap-1">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => openEditModal(item)}
+                        data-testid={`btn-edit-${idx}`}
+                        aria-label={`Edit ${item.title}`}
+                        className="text-[#0D7377] hover:bg-[#DCE9E6]/60"
+                      >
+                        <Edit className="h-4 w-4" aria-hidden="true" />
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => handleDeleteGoal(item.id)}
+                        data-testid={`btn-delete-${idx}`}
+                        aria-label={`Delete ${item.title}`}
+                        className="text-[#A22C28] hover:bg-[#FCECEB]"
+                      >
+                        <Trash2 className="h-4 w-4" aria-hidden="true" />
+                      </Button>
+                    </div>
+                  )}
+                </div>
 
-        .unnati-demo-banner {
-          background: #fffbeb;
-          border: 1px solid #fde68a;
-          border-radius: 12px;
-          padding: 1.25rem 1.5rem;
-          margin-bottom: 2rem;
-          display: flex;
-          align-items: center;
-          gap: 1rem;
-          flex-wrap: wrap;
-        }
+                <div className="flex items-center gap-3">
+                  <Progress value={item.percent_complete} className="h-2" />
+                  <span className="w-12 text-right text-sm font-bold text-[#0D7377] tabular-nums">
+                    {item.percent_complete}%
+                  </span>
+                </div>
 
-        .unnati-demo-icon {
-          width: 40px;
-          height: 40px;
-          border-radius: 10px;
-          background: #fef3c7;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          flex-shrink: 0;
-        }
+                <div className="grid gap-3 sm:grid-cols-2 lg:max-w-lg">
+                  <Select
+                    value={item.status}
+                    onValueChange={(value) =>
+                      handleUpdateProgress(item.id, value, item.percent_complete)
+                    }
+                  >
+                    <SelectTrigger
+                      data-testid={`status-select-${idx}`}
+                      aria-label={`Status for ${item.title}`}
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="not_started">Not Started</SelectItem>
+                      <SelectItem value="in_progress">In Progress</SelectItem>
+                      <SelectItem value="completed">Completed</SelectItem>
+                    </SelectContent>
+                  </Select>
 
-        .unnati-demo-text {
-          flex: 1;
-          min-width: 260px;
-          color: #78350f;
-          font-size: 0.92rem;
-          line-height: 1.5;
-        }
+                  <Select
+                    value={String(Math.round(item.percent_complete))}
+                    onValueChange={(value) =>
+                      handleUpdateProgress(item.id, item.status, parseFloat(value))
+                    }
+                  >
+                    <SelectTrigger
+                      data-testid={`percent-select-${idx}`}
+                      aria-label={`Percent complete for ${item.title}`}
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {[0, 25, 50, 65, 75, 100].map((val) => (
+                        <SelectItem key={val} value={String(val)}>
+                          {val}%
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
 
-        .unnati-demo-btn {
-          border-color: #f59e0b;
-          color: #b45309;
-          font-weight: 600;
-          background: white;
-          transition: all 0.2s ease;
-        }
+                {item.due_date && (
+                  <div className="flex items-center gap-2 border-t border-[#E1E5E2] pt-3 text-xs text-[#667477]">
+                    <Calendar className="h-3.5 w-3.5 text-[#0D7377]" aria-hidden="true" />
+                    <span>Due: {new Date(item.due_date).toLocaleDateString()}</span>
+                  </div>
+                )}
+              </article>
+            ))}
+          </div>
+        )}
+      </section>
 
-        .unnati-demo-btn:hover {
-          background: #fef3c7;
-          color: #78350f;
-        }
-
-        .stats-grid {
-          display: grid;
-          grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
-          gap: 1.5rem;
-          margin-bottom: 2rem;
-        }
-
-        .stat-card {
-          box-shadow: 0 2px 12px rgba(0, 0, 0, 0.08);
-        }
-
-        .stat-content {
-          display: flex;
-          align-items: center;
-          gap: 1.5rem;
-          padding: 1.5rem;
-        }
-
-        .stat-icon {
-          width: 64px;
-          height: 64px;
-          border-radius: 12px;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-        }
-
-        .stat-info h3 {
-          font-size: 2rem;
-          font-weight: 700;
-          margin-bottom: 0.25rem;
-          color: #1a1a2e;
-        }
-
-        .stat-info p {
-          color: #6b7280;
-          font-size: 0.875rem;
-        }
-
-        .circular-progress {
-          width: 100px;
-          height: 100px;
-          margin-bottom: 1rem;
-        }
-
-        .stat-content p {
-          text-align: center;
-          color: #6b7280;
-        }
-
-        .actions-bar {
-          display: flex;
-          gap: 1rem;
-          margin-bottom: 2rem;
-        }
-
-        .dialog-form {
-          display: flex;
-          flex-direction: column;
-          gap: 1rem;
-          padding: 1rem 0;
-        }
-
-        .form-group {
-          display: flex;
-          flex-direction: column;
-          gap: 0.5rem;
-        }
-
-        .form-row {
-          display: grid;
-          grid-template-columns: 1fr 1fr;
-          gap: 1rem;
-        }
-
-        .deadlines-card {
-          margin-bottom: 2rem;
-          box-shadow: 0 2px 12px rgba(0, 0, 0, 0.08);
-        }
-
-        .deadlines-card h2 {
-          font-size: 1.5rem;
-          margin-bottom: 1.5rem;
-          color: #1a1a2e;
-        }
-
-        .deadlines-list {
-          display: flex;
-          flex-direction: column;
-          gap: 1rem;
-        }
-
-        .deadline-item {
-          display: flex;
-          align-items: center;
-          gap: 1rem;
-          padding: 1rem;
-          background: #f5f7fa;
-          border-radius: 8px;
-        }
-
-        .deadline-icon {
-          width: 40px;
-          height: 40px;
-          background: rgba(67, 233, 123, 0.1);
-          border-radius: 8px;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          color: #43e97b;
-        }
-
-        .deadline-content h4 {
-          font-size: 1rem;
-          margin-bottom: 0.25rem;
-          color: #1a1a2e;
-        }
-
-        .deadline-date {
-          font-size: 0.875rem;
-          color: #6b7280;
-        }
-
-        .progress-section h2 {
-          font-size: 1.75rem;
-          margin-bottom: 1.5rem;
-          color: #1a1a2e;
-        }
-
-        .empty-state {
-          text-align: center;
-          padding: 3rem;
-          color: #6b7280;
-        }
-
-        .progress-list {
-          display: flex;
-          flex-direction: column;
-          gap: 1.5rem;
-        }
-
-        .progress-item {
-          box-shadow: 0 2px 12px rgba(0, 0, 0, 0.08);
-        }
-
-        .progress-content {
-          padding: 1.5rem;
-        }
-
-        .progress-header {
-          display: flex;
-          justify-content: space-between;
-          align-items: flex-start;
-          margin-bottom: 1rem;
-        }
-
-        .progress-title-section {
-          display: flex;
-          align-items: flex-start;
-          gap: 1rem;
-          flex: 1;
-        }
-
-        .progress-title-section h3 {
-          font-size: 1.125rem;
-          font-weight: 600;
-          margin-bottom: 0.25rem;
-          color: #1a1a2e;
-        }
-
-        .item-type {
-          font-size: 0.875rem;
-          color: #6b7280;
-          text-transform: capitalize;
-        }
-
-        .progress-actions {
-          display: flex;
-          gap: 0.5rem;
-        }
-
-        .item-description {
-          color: #4a5568;
-          margin-bottom: 1rem;
-          padding-left: 2.5rem;
-        }
-
-        .progress-bar-section {
-          display: flex;
-          align-items: center;
-          gap: 1rem;
-          margin-bottom: 1rem;
-        }
-
-        .progress-bar-section span {
-          min-width: 50px;
-          font-weight: 600;
-          color: #667eea;
-        }
-
-        .progress-controls {
-          display: flex;
-          gap: 1rem;
-          margin-bottom: 1rem;
-        }
-
-        .status-select, .percent-select {
-          flex: 1;
-        }
-
-        .item-footer {
-          display: flex;
-          align-items: center;
-          gap: 0.5rem;
-          padding-top: 1rem;
-          border-top: 1px solid #e8ecf1;
-          color: #6b7280;
-          font-size: 0.875rem;
-        }
-
-        .loading {
-          text-align: center;
-          padding: 3rem;
-          font-size: 1.125rem;
-        }
-
-        @media (max-width: 768px) {
-          .stats-grid {
-            grid-template-columns: 1fr;
-          }
-
-          .actions-bar {
-            flex-direction: column;
-          }
-
-          .form-row {
-            grid-template-columns: 1fr;
-          }
-        }
-      `}</style>
+      {/* Edit Goal Dialog */}
+      <Dialog open={editDialogOpen} onOpenChange={setEditDialogOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle className="font-display text-xl text-[#021227]">
+              Edit Custom Goal
+            </DialogTitle>
+          </DialogHeader>
+          <form onSubmit={handleSaveEditGoal} className="space-y-4 pt-2">
+            <div className="space-y-1.5">
+              <Label htmlFor="edit-title">Goal Title</Label>
+              <Input
+                id="edit-title"
+                value={editGoal.title}
+                onChange={(e) => setEditGoal({ ...editGoal, title: e.target.value })}
+                required
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="edit-description">Description</Label>
+              <Textarea
+                id="edit-description"
+                value={editGoal.description}
+                onChange={(e) => setEditGoal({ ...editGoal, description: e.target.value })}
+                rows={3}
+              />
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <Label htmlFor="edit-start-date">Start Date</Label>
+                <Input
+                  id="edit-start-date"
+                  type="date"
+                  value={editGoal.start_date}
+                  onChange={(e) => setEditGoal({ ...editGoal, start_date: e.target.value })}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="edit-due-date">Due Date</Label>
+                <Input
+                  id="edit-due-date"
+                  type="date"
+                  value={editGoal.due_date}
+                  onChange={(e) => setEditGoal({ ...editGoal, due_date: e.target.value })}
+                />
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setEditDialogOpen(false)}
+              >
+                Cancel
+              </Button>
+              <Button type="submit" className="bg-[#0D7377] text-white hover:bg-[#0A5C60]">
+                Save Changes
+              </Button>
+            </div>
+          </form>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 };

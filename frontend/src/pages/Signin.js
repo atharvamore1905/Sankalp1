@@ -1,356 +1,201 @@
-import { useState } from 'react';
-import { useNavigate, Link } from 'react-router-dom';
-import { useAuth } from '../context/AuthContext';
-import { LogIn, Mail, Lock, AlertCircle, Sparkles, ArrowRight, ShieldCheck } from 'lucide-react';
-import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
-import { Label } from '@/components/ui/label';
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { useState } from "react";
+import { useNavigate, Link } from "react-router-dom";
+import { useAuth } from "../context/AuthContext";
+import {
+  LogIn,
+  Mail,
+  Lock,
+  AlertCircle,
+  Sparkles,
+  ArrowRight,
+  ShieldCheck,
+} from "lucide-react";
+import { formatApiError } from "../lib/errors";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { BrandMark } from "@/components/ds";
 
 const Signin = () => {
   const navigate = useNavigate();
   const { login, guestLogin } = useAuth();
-  const [formData, setFormData] = useState({ email: '', password: '' });
-  const [error, setError] = useState('');
+  const [formData, setFormData] = useState({ email: "", password: "" });
+  const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [guestLoading, setGuestLoading] = useState(false);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    setError('');
+    setError("");
     setLoading(true);
 
     try {
       await login(formData.email, formData.password);
-      navigate('/dashboard');
+      navigate("/dashboard");
     } catch (err) {
-      setError(err.response?.data?.detail || 'Login failed. Please try again.');
+      setError(formatApiError(err, "Login failed. Please try again."));
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   const handleGuestLogin = async () => {
-    setError('');
+    setError("");
     setGuestLoading(true);
     try {
       await guestLogin();
-      navigate('/dashboard');
+      navigate("/dashboard");
     } catch (err) {
-      setError('Unable to initialize guest session. Please try again.');
+      setError(
+        formatApiError(err, "Unable to initialize guest session. Please try again.")
+      );
+    } finally {
+      setGuestLoading(false);
     }
-    setGuestLoading(false);
   };
 
   return (
-    <div className="auth-page" data-testid="signin-page">
-      <div className="auth-container">
-        <Card className="auth-card">
-          <CardHeader className="auth-header">
-            <div className="auth-icon">
-              <LogIn size={40} />
+    <div
+      className="flex min-h-[calc(100dvh-4rem)] items-center justify-center bg-[#F5F2EA] px-4 py-12"
+      data-testid="signin-page"
+    >
+      <div className="w-full max-w-md space-y-6">
+        <div className="text-center space-y-2">
+          <div className="flex justify-center">
+            <BrandMark size="lg" />
+          </div>
+          <h1 className="pt-2 font-display text-3xl font-bold text-[#021227]">
+            Sign in to your account
+          </h1>
+          <p className="text-sm text-[#667477]">
+            Continue your career roadmap, skill matching, and progress tracking.
+          </p>
+        </div>
+
+        <div className="surface-card overflow-hidden p-6 sm:p-7 space-y-6">
+          {/* Guest Demo Mode Option (Midnight Navy structural block + Primary Teal CTA) */}
+          <div
+            className="rounded-xl border border-[#0B203B] bg-[#021227] p-5 text-[#F5F2EA]"
+            data-testid="guest-hero-box"
+          >
+            <div className="inline-flex items-center gap-1.5 rounded-full border border-[#0D7377]/60 bg-[#0D7377]/25 px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-[#DCE9E6]">
+              <Sparkles className="h-3 w-3 text-[#DCE9E6]" aria-hidden="true" />
+              <span>Guest Mode</span>
             </div>
-            <CardTitle>Sign In to Sankalp</CardTitle>
-            <p>Welcome back! Continue your career journey</p>
-          </CardHeader>
-          <CardContent>
-            {/* Prominent Demo Mode / Continue as Guest Option */}
-            <div className="guest-hero-box" data-testid="guest-hero-box">
-              <div className="guest-hero-badge">
-                <Sparkles size={14} className="text-amber-300" />
-                <span>Guest Mode</span>
-              </div>
-              <h4>Explore Sankalp Instantly</h4>
-              <p>Experience all 6 modules and AI career counseling with zero registration.</p>
-              <Button
-                type="button"
-                onClick={handleGuestLogin}
-                disabled={guestLoading}
-                className="guest-action-btn"
-                data-testid="btn-guest-login"
+            <h2 className="mt-2.5 font-display text-lg font-bold text-white">
+              Explore Instantly
+            </h2>
+            <p className="mt-1 text-xs leading-relaxed text-[#CBD6E2]">
+              Try all 6 modules and AI career counseling in an isolated session with zero registration.
+            </p>
+            <Button
+              type="button"
+              onClick={handleGuestLogin}
+              disabled={guestLoading}
+              className="mt-4 w-full bg-[#0D7377] font-semibold text-white hover:bg-[#149196]"
+              data-testid="btn-guest-login"
+            >
+              <Sparkles className="h-4 w-4" aria-hidden="true" />
+              <span>{guestLoading ? "Launching Demo Mode..." : "Continue as Guest"}</span>
+              <ArrowRight className="h-4 w-4" aria-hidden="true" />
+            </Button>
+          </div>
+
+          <div className="relative flex items-center">
+            <div className="flex-grow border-t border-[#E1E5E2]" />
+            <span className="px-3 text-[11px] font-semibold uppercase tracking-wider text-[#667477]">
+              or sign in with account
+            </span>
+            <div className="flex-grow border-t border-[#E1E5E2]" />
+          </div>
+
+          <form onSubmit={handleSubmit} className="space-y-4">
+            {error && (
+              <div
+                role="alert"
+                className="flex items-start gap-2.5 rounded-xl border border-[#F0C1BF] bg-[#FCECEB] px-3.5 py-3 text-sm text-[#A22C28]"
+                data-testid="error-message"
               >
-                <Sparkles size={18} className="mr-2 text-amber-300" />
-                {guestLoading ? 'Launching Demo Mode...' : 'Continue as Guest'}
-                <ArrowRight size={16} className="ml-2" />
-              </Button>
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>{error}</span>
+              </div>
+            )}
+
+            <div className="space-y-1.5">
+              <Label htmlFor="email">Email Address</Label>
+              <div className="relative">
+                <Mail
+                  className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-[#667477]"
+                  aria-hidden="true"
+                />
+                <Input
+                  id="email"
+                  type="email"
+                  autoComplete="email"
+                  placeholder="your@email.com"
+                  value={formData.email}
+                  onChange={(e) => setFormData({ ...formData, email: e.target.value })}
+                  required
+                  className="pl-9"
+                  data-testid="input-email"
+                />
+              </div>
             </div>
 
-            <div className="auth-divider">
-              <span>OR SIGN IN WITH ACCOUNT</span>
+            <div className="space-y-1.5">
+              <Label htmlFor="password">Password</Label>
+              <div className="relative">
+                <Lock
+                  className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-[#667477]"
+                  aria-hidden="true"
+                />
+                <Input
+                  id="password"
+                  type="password"
+                  autoComplete="current-password"
+                  placeholder="••••••••"
+                  value={formData.password}
+                  onChange={(e) => setFormData({ ...formData, password: e.target.value })}
+                  required
+                  className="pl-9"
+                  data-testid="input-password"
+                />
+              </div>
             </div>
 
-            <form onSubmit={handleSubmit} className="auth-form">
-              {error && (
-                <div className="error-alert" data-testid="error-message">
-                  <AlertCircle size={20} />
-                  <span>{error}</span>
-                </div>
-              )}
+            <Button
+              type="submit"
+              disabled={loading}
+              className="w-full h-11 bg-[#0D7377] text-white hover:bg-[#0A5C60]"
+              data-testid="btn-signin"
+            >
+              <LogIn className="h-4 w-4" aria-hidden="true" />
+              <span>{loading ? "Signing In..." : "Sign In"}</span>
+            </Button>
 
-              <div className="form-group">
-                <Label htmlFor="email">Email Address</Label>
-                <div className="input-with-icon">
-                  <Mail size={18} />
-                  <Input
-                    id="email"
-                    type="email"
-                    placeholder="your@email.com"
-                    value={formData.email}
-                    onChange={(e) => setFormData({ ...formData, email: e.target.value })}
-                    required
-                    data-testid="input-email"
-                  />
-                </div>
-              </div>
+            <div className="pt-2 text-center text-sm text-[#667477]">
+              <span>Don&apos;t have an account? </span>
+              <Link
+                to="/signup"
+                data-testid="link-signup"
+                className="font-semibold text-[#0D7377] hover:underline"
+              >
+                Sign Up
+              </Link>
+            </div>
 
-              <div className="form-group">
-                <Label htmlFor="password">Password</Label>
-                <div className="input-with-icon">
-                  <Lock size={18} />
-                  <Input
-                    id="password"
-                    type="password"
-                    placeholder="••••••••"
-                    value={formData.password}
-                    onChange={(e) => setFormData({ ...formData, password: e.target.value })}
-                    required
-                    data-testid="input-password"
-                  />
-                </div>
-              </div>
-
-              <Button type="submit" disabled={loading} className="auth-button" data-testid="btn-signin">
-                {loading ? 'Signing In...' : 'Sign In'}
-              </Button>
-
-              <div className="auth-footer">
-                <span>Don't have an account?</span>
-                <Link to="/signup" data-testid="link-signup">Sign Up</Link>
-              </div>
-
-              <div className="admin-shortcut">
-                <Link to="/admin-login" className="admin-link">
-                  <ShieldCheck size={14} className="inline mr-1" />
-                  Administrator Portal
-                </Link>
-              </div>
-            </form>
-          </CardContent>
-        </Card>
+            <div className="border-t border-dashed border-[#E1E5E2] pt-3 text-center">
+              <Link
+                to="/admin-login"
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-[#667477] hover:text-[#0D7377] hover:underline"
+              >
+                <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Administrator Portal</span>
+              </Link>
+            </div>
+          </form>
+        </div>
       </div>
-
-      <style jsx>{`
-        .auth-page {
-          min-height: 100vh;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-          padding: 2rem;
-        }
-
-        .auth-container {
-          width: 100%;
-          max-width: 480px;
-        }
-
-        .auth-card {
-          box-shadow: 0 10px 40px rgba(0, 0, 0, 0.2);
-          border-radius: 16px;
-          overflow: hidden;
-        }
-
-        .auth-header {
-          text-align: center;
-          padding: 2rem 2rem 1rem;
-        }
-
-        .auth-icon {
-          width: 72px;
-          height: 72px;
-          margin: 0 auto 1.25rem;
-          background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-          border-radius: 50%;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          color: white;
-          box-shadow: 0 8px 20px rgba(102, 126, 234, 0.35);
-        }
-
-        .auth-header h3 {
-          font-size: 1.75rem;
-          margin-bottom: 0.5rem;
-          color: #1a1a2e;
-        }
-
-        .auth-header p {
-          color: #6b7280;
-          font-size: 0.95rem;
-        }
-
-        .guest-hero-box {
-          background: linear-gradient(135deg, #1e1b4b 0%, #312e81 100%);
-          color: white;
-          padding: 1.5rem;
-          border-radius: 12px;
-          margin: 0 1rem 1.5rem;
-          box-shadow: 0 6px 20px rgba(49, 46, 129, 0.25);
-          border: 1px solid rgba(255, 255, 255, 0.15);
-          text-align: center;
-        }
-
-        .guest-hero-badge {
-          display: inline-flex;
-          align-items: center;
-          gap: 0.4rem;
-          background: rgba(255, 255, 255, 0.12);
-          padding: 0.25rem 0.75rem;
-          border-radius: 50px;
-          font-size: 0.75rem;
-          font-weight: 600;
-          color: #fef3c7;
-          margin-bottom: 0.75rem;
-          letter-spacing: 0.5px;
-          text-transform: uppercase;
-        }
-
-        .guest-hero-box h4 {
-          font-size: 1.25rem;
-          font-weight: 700;
-          margin-bottom: 0.4rem;
-          color: #ffffff;
-        }
-
-        .guest-hero-box p {
-          font-size: 0.85rem;
-          color: #c7d2fe;
-          margin-bottom: 1rem;
-          line-height: 1.4;
-        }
-
-        .guest-action-btn {
-          width: 100%;
-          background: linear-gradient(135deg, #4f46e5 0%, #7c3aed 100%);
-          color: white;
-          font-weight: 600;
-          font-size: 1rem;
-          padding: 0.85rem;
-          border: 1px solid rgba(255, 255, 255, 0.2);
-          transition: all 0.2s ease;
-        }
-
-        .guest-action-btn:hover {
-          background: linear-gradient(135deg, #4338ca 0%, #6d28d9 100%);
-          transform: translateY(-1px);
-          box-shadow: 0 6px 16px rgba(79, 70, 229, 0.4);
-        }
-
-        .auth-divider {
-          display: flex;
-          align-items: center;
-          text-align: center;
-          margin: 1.5rem 1rem 1.25rem;
-          color: #9ca3af;
-          font-size: 0.75rem;
-          font-weight: 600;
-          letter-spacing: 0.5px;
-        }
-
-        .auth-divider::before,
-        .auth-divider::after {
-          content: '';
-          flex: 1;
-          border-bottom: 1px solid #e5e7eb;
-        }
-
-        .auth-divider span {
-          padding: 0 0.75rem;
-        }
-
-        .auth-form {
-          padding: 0 1rem 1rem;
-        }
-
-        .form-group {
-          margin-bottom: 1.25rem;
-        }
-
-        .input-with-icon {
-          position: relative;
-          display: flex;
-          align-items: center;
-        }
-
-        .input-with-icon svg {
-          position: absolute;
-          left: 12px;
-          color: #6b7280;
-        }
-
-        .input-with-icon input {
-          padding-left: 40px;
-        }
-
-        .error-alert {
-          display: flex;
-          align-items: center;
-          gap: 0.75rem;
-          padding: 0.85rem;
-          background: rgba(239, 68, 68, 0.1);
-          border: 1px solid rgba(239, 68, 68, 0.3);
-          border-radius: 8px;
-          color: #dc2626;
-          margin-bottom: 1.25rem;
-          font-size: 0.9rem;
-        }
-
-        .auth-button {
-          width: 100%;
-          background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-          padding: 0.85rem;
-          font-size: 1rem;
-          font-weight: 600;
-          margin-top: 0.5rem;
-        }
-
-        .auth-footer {
-          text-align: center;
-          margin-top: 1.25rem;
-          color: #6b7280;
-          font-size: 0.9rem;
-        }
-
-        .auth-footer a {
-          color: #667eea;
-          font-weight: 600;
-          text-decoration: none;
-          margin-left: 0.5rem;
-        }
-
-        .auth-footer a:hover {
-          text-decoration: underline;
-        }
-
-        .admin-shortcut {
-          text-align: center;
-          margin-top: 1rem;
-          padding-top: 0.75rem;
-          border-top: 1px dashed #e5e7eb;
-        }
-
-        .admin-link {
-          font-size: 0.8rem;
-          color: #6b7280;
-          text-decoration: none;
-          display: inline-flex;
-          align-items: center;
-        }
-
-        .admin-link:hover {
-          color: #4b5563;
-          text-decoration: underline;
-        }
-      `}</style>
     </div>
   );
 };

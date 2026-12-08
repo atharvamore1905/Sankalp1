@@ -59,25 +59,34 @@ def get_mongo_client() -> Optional[AsyncIOMotorClient]:
     global _client
     if _client is not None:
         return _client
-    
+
     mongo_url = os.environ.get('MONGO_URL')
     if mongo_url:
         try:
             _client = AsyncIOMotorClient(
                 mongo_url,
                 serverSelectionTimeoutMS=5000,
-                maxIdleTimeMS=45000
+                connectTimeoutMS=5000,
+                socketTimeoutMS=15000,
+                maxIdleTimeMS=45000,
+                maxPoolSize=10
             )
             return _client
         except Exception as e:
-            logger.error(f"Failed to connect to MongoDB Atlas: {e}")
+            logger.error(f"Failed to initialize MongoDB Atlas client: {type(e).__name__}")
             return None
     elif os.environ.get('LOCAL_DEV') == 'true':
         try:
-            _client = AsyncIOMotorClient('mongodb://localhost:27017', serverSelectionTimeoutMS=2000)
+            _client = AsyncIOMotorClient(
+                'mongodb://localhost:27017',
+                serverSelectionTimeoutMS=2000,
+                connectTimeoutMS=2000,
+                socketTimeoutMS=10000,
+                maxPoolSize=10
+            )
             return _client
         except Exception as e:
-            logger.error(f"Failed to connect to local MongoDB: {e}")
+            logger.error(f"Failed to initialize local MongoDB client: {type(e).__name__}")
             return None
     return None
 
@@ -85,7 +94,7 @@ def get_db() -> Optional[AsyncIOMotorDatabase]:
     global _db
     if _db is not None:
         return _db
-    
+
     client = get_mongo_client()
     if client is not None:
         db_name = os.environ.get('DB_NAME', 'sankalp')
@@ -130,7 +139,7 @@ async def init_db_indexes(database: AsyncIOMotorDatabase):
 
         logger.info("Successfully initialized MongoDB indexes.")
     except Exception as e:
-        logger.warning(f"Could not create database indexes (non-fatal): {e}")
+        logger.warning(f"Could not create database indexes (non-fatal): {type(e).__name__}")
 
 
 # ----------------- Fallback JSON Loaders -----------------
@@ -160,7 +169,7 @@ async def fetch_jobs_from_db(include_unpublished: bool = False) -> List[Dict[str
                 cache.set(cache_key, jobs, 300)
                 return jobs
         except Exception as e:
-            logger.warning(f"Error fetching jobs from MongoDB, using fallback: {e}")
+            logger.warning(f"Error fetching jobs from MongoDB, using fallback: {type(e).__name__}")
 
     # Fallback to seed JSON
     jobs = load_seed_json("data_jobs.json")
@@ -182,7 +191,7 @@ async def fetch_skills_from_db(include_unpublished: bool = False) -> List[Dict[s
                 cache.set(cache_key, skills, 300)
                 return skills
         except Exception as e:
-            logger.warning(f"Error fetching skills from MongoDB, using fallback: {e}")
+            logger.warning(f"Error fetching skills from MongoDB, using fallback: {type(e).__name__}")
 
     # Fallback to seed JSON
     skills = load_seed_json("data_skills.json")
@@ -204,7 +213,7 @@ async def fetch_courses_from_db(include_unpublished: bool = False) -> List[Dict[
                 cache.set(cache_key, courses, 300)
                 return courses
         except Exception as e:
-            logger.warning(f"Error fetching courses from MongoDB, using fallback: {e}")
+            logger.warning(f"Error fetching courses from MongoDB, using fallback: {type(e).__name__}")
 
     # Fallback to seed JSON
     courses = load_seed_json("data_courses.json")
@@ -226,7 +235,7 @@ async def fetch_colleges_from_db(include_unpublished: bool = False) -> List[Dict
                 cache.set(cache_key, colleges, 300)
                 return colleges
         except Exception as e:
-            logger.warning(f"Error fetching colleges from MongoDB, using fallback: {e}")
+            logger.warning(f"Error fetching colleges from MongoDB, using fallback: {type(e).__name__}")
 
     # If colleges collection not populated yet, derive from courses with type UG/PG
     all_courses = await fetch_courses_from_db(include_unpublished)
@@ -248,7 +257,7 @@ async def fetch_interest_mappings_from_db() -> Dict[str, List[str]]:
                 cache.set("interest_mappings", mappings, 300)
                 return mappings
         except Exception as e:
-            logger.warning(f"Error fetching interest mappings from MongoDB, using fallback: {e}")
+            logger.warning(f"Error fetching interest mappings from MongoDB, using fallback: {type(e).__name__}")
 
     # Fallback to seed JSON
     mappings = load_seed_json("data_interest_matrix.json")

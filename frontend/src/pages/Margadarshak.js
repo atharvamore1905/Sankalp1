@@ -1,17 +1,72 @@
-import { useState } from "react";
+import { useState, useRef, useEffect } from "react";
 import axios from "axios";
-import { Brain, Send, Loader, Download, Sparkles, CheckCircle2 } from "lucide-react";
+import {
+  Brain,
+  Send,
+  Loader2,
+  Download,
+  Sparkles,
+  CheckCircle2,
+  Compass,
+  Award,
+  Layers,
+  Clock,
+  ArrowRight,
+  MessageSquare,
+} from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 import { toast } from "sonner";
+import { API } from "../lib/api";
+import { formatApiError } from "../lib/errors";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { Card, CardContent } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { PageHeader, StatusBadge, EmptyState } from "@/components/ds";
 
-const BACKEND_URL = process.env.REACT_APP_BACKEND_URL || '';
-const API = `${BACKEND_URL}/api`;
+function FormattedCounselorMessage({ text }) {
+  const lines = String(text || "").split("\n");
+
+  const renderInlineBold = (line) => {
+    const parts = line.split(/(\*\*[^*]+\*\*)/g);
+    return parts.map((part, idx) => {
+      if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
+        return (
+          <strong key={idx} className="font-semibold text-[#021227]">
+            {part.slice(2, -2)}
+          </strong>
+        );
+      }
+      return <span key={idx}>{part}</span>;
+    });
+  };
+
+  return (
+    <div className="space-y-1.5 text-sm leading-relaxed text-[#021227]">
+      {lines.map((line, i) => {
+        const trimmed = line.trim();
+        if (!trimmed) return <div key={i} className="h-1" />;
+        if (trimmed.startsWith("•") || trimmed.startsWith("- ")) {
+          const cleanLine = trimmed.replace(/^[•-]\s*/, "");
+          return (
+            <div key={i} className="flex items-start gap-2 pl-1">
+              <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-[#0D7377]" />
+              <span>{renderInlineBold(cleanLine)}</span>
+            </div>
+          );
+        }
+        return <p key={i}>{renderInlineBold(line)}</p>;
+      })}
+    </div>
+  );
+}
+
+const STARTER_PROMPTS = [
+  "Compare Data Analyst vs Data Scientist career paths",
+  "Suggest a 6-month learning plan for Cloud Engineering",
+  "How should I prepare for Full-Stack Developer interviews?",
+];
 
 const Margadarshak = () => {
   const { user } = useAuth();
@@ -24,24 +79,31 @@ const Margadarshak = () => {
     domain: "",
     budget: "",
     time_availability: "",
-    future_goals: ""
+    future_goals: "",
   });
+  const [formError, setFormError] = useState("");
   const [recommendations, setRecommendations] = useState(null);
   const [roadmap, setRoadmap] = useState(null);
   const [loading, setLoading] = useState(false);
   const [importing, setImporting] = useState(false);
-  
-  // Chat state
+
   const [chatMessages, setChatMessages] = useState([]);
   const [chatInput, setChatInput] = useState("");
   const [chatLoading, setChatLoading] = useState(false);
   const [sessionId] = useState(`session_${Date.now()}`);
+  const chatEndRef = useRef(null);
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }, [chatMessages, chatLoading]);
 
   const handleInputChange = (e) => {
-    setFormData({ ...formData, [e.target.name]: e.target.value });
+    setFormError("");
+    setFormData((prev) => ({ ...prev, [e.target.name]: e.target.value }));
   };
 
   const handleFillDemoData = () => {
+    setFormError("");
     setFormData({
       marks_10th: "88",
       marks_12th: "84",
@@ -50,92 +112,167 @@ const Margadarshak = () => {
       domain: "Data Science & Machine Learning",
       budget: "50000",
       time_availability: "6 months",
-      future_goals: "Aspiring AI/ML Engineer aiming to build real-world intelligent systems and scalable pipelines."
+      future_goals:
+        "Aspiring AI/ML Engineer aiming to build real-world intelligent systems and scalable pipelines.",
     });
     toast.success("Loaded sample profile data!");
   };
 
+  const buildValidatedPayload = () => {
+    const m10 = parseFloat(formData.marks_10th);
+    const m12 = parseFloat(formData.marks_12th);
+    const gpa = parseFloat(formData.gpa);
+    const backlogs = parseInt(formData.backlogs === "" ? "0" : formData.backlogs, 10);
+    const domain = formData.domain.trim();
+
+    if (Number.isNaN(m10) || m10 < 0 || m10 > 100) {
+      setFormError("Please enter valid 10th marks between 0 and 100.");
+      return null;
+    }
+    if (Number.isNaN(m12) || m12 < 0 || m12 > 100) {
+      setFormError("Please enter valid 12th marks between 0 and 100.");
+      return null;
+    }
+    if (Number.isNaN(gpa) || gpa < 0 || gpa > 10) {
+      setFormError("Please enter a valid GPA / CGPA between 0 and 10.");
+      return null;
+    }
+    if (Number.isNaN(backlogs) || backlogs < 0 || backlogs > 50) {
+      setFormError("Please enter active backlogs (0 or higher).");
+      return null;
+    }
+    if (!domain) {
+      setFormError("Please specify your preferred career domain or field.");
+      return null;
+    }
+
+    const payload = {
+      marks_10th: m10,
+      marks_12th: m12,
+      gpa,
+      backlogs,
+      domain,
+    };
+
+    if (formData.budget !== "" && !Number.isNaN(parseFloat(formData.budget))) {
+      payload.budget = parseFloat(formData.budget);
+    }
+    if (formData.time_availability.trim()) {
+      payload.time_availability = formData.time_availability.trim();
+    }
+    if (formData.future_goals.trim()) {
+      payload.future_goals = formData.future_goals.trim();
+    }
+    return payload;
+  };
+
   const handleRecommendation = async () => {
+    const payload = buildValidatedPayload();
+    if (!payload) {
+      toast.error("Please fill in your academic details and preferred domain.");
+      return;
+    }
+
     setLoading(true);
     try {
-      const res = await axios.post(`${API}/margadarshak/recommend`, {
-        marks_10th: parseFloat(formData.marks_10th),
-        marks_12th: parseFloat(formData.marks_12th),
-        gpa: parseFloat(formData.gpa),
-        backlogs: parseInt(formData.backlogs),
-        domain: formData.domain,
-        budget: parseFloat(formData.budget),
-        time_availability: formData.time_availability,
-        future_goals: formData.future_goals
+      const res = await axios.post(`${API}/margadarshak/recommend`, payload, {
+        withCredentials: true,
       });
       setRecommendations(res.data);
       setActiveTab("results");
     } catch (error) {
-      console.error("Error getting recommendations:", error);
-      toast.error("Failed to generate recommendations. Please check inputs.");
+      const msg = formatApiError(
+        error,
+        "Failed to generate recommendations. Please check your inputs."
+      );
+      setFormError(msg);
+      toast.error(msg);
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
-  const handleRoadmap = async () => {
+  const handleRoadmap = async (overrideDomain = null) => {
+    let payload;
+    if (overrideDomain) {
+      payload = {
+        marks_10th: parseFloat(formData.marks_10th) || 80,
+        marks_12th: parseFloat(formData.marks_12th) || 80,
+        gpa: parseFloat(formData.gpa) || 7.5,
+        backlogs: parseInt(formData.backlogs || "0", 10) || 0,
+        domain: overrideDomain,
+      };
+    } else {
+      payload = buildValidatedPayload();
+      if (!payload) {
+        toast.error("Please fill in your academic details and preferred domain.");
+        return;
+      }
+    }
+
     setLoading(true);
     try {
-      const res = await axios.post(`${API}/margadarshak/roadmap`, {
-        marks_10th: parseFloat(formData.marks_10th),
-        marks_12th: parseFloat(formData.marks_12th),
-        gpa: parseFloat(formData.gpa),
-        backlogs: parseInt(formData.backlogs),
-        domain: formData.domain,
-        budget: parseFloat(formData.budget),
-        time_availability: formData.time_availability,
-        future_goals: formData.future_goals
+      const res = await axios.post(`${API}/margadarshak/roadmap`, payload, {
+        withCredentials: true,
       });
       setRoadmap(res.data);
       setActiveTab("roadmap");
     } catch (error) {
-      console.error("Error getting roadmap:", error);
-      toast.error("Failed to generate roadmap. Please check inputs.");
+      const msg = formatApiError(
+        error,
+        "Failed to generate roadmap. Please check your inputs."
+      );
+      setFormError(msg);
+      toast.error(msg);
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
-  const handleChat = async () => {
-    if (!chatInput.trim()) return;
-    
-    const userMessage = { role: "user", content: chatInput };
-    setChatMessages(prev => [...prev, userMessage]);
-    const currentInput = chatInput;
+  const sendChatMessage = async (textToSend) => {
+    const clean = textToSend.trim();
+    if (!clean || chatLoading) return;
+
+    const userMessage = { role: "user", content: clean };
+    setChatMessages((prev) => [...prev, userMessage]);
     setChatInput("");
     setChatLoading(true);
-    
+
     try {
       const res = await axios.post(
         `${API}/margadarshak/chat`,
         {
-          message: currentInput,
-          session_id: sessionId
+          message: clean,
+          session_id: sessionId,
         },
         { withCredentials: true }
       );
-      
-      const aiMessage = { 
-        role: "assistant", 
+
+      const aiMessage = {
+        role: "assistant",
         content: res.data.response,
         provider: res.data.provider,
-        limit_reached: res.data.limit_reached
+        limit_reached: res.data.limit_reached,
       };
-      setChatMessages(prev => [...prev, aiMessage]);
+      setChatMessages((prev) => [...prev, aiMessage]);
     } catch (error) {
-      console.error("Error in chat:", error);
-      const errorMessage = { role: "assistant", content: "Sorry, I encountered an error. Please try again." };
-      setChatMessages(prev => [...prev, errorMessage]);
+      setChatMessages((prev) => [
+        ...prev,
+        {
+          role: "assistant",
+          content: formatApiError(
+            error,
+            "Sorry, I encountered an error consulting career intelligence. Please try again."
+          ),
+        },
+      ]);
+    } finally {
+      setChatLoading(false);
     }
-    setChatLoading(false);
   };
 
   const handleImportToUnnati = async () => {
     if (!roadmap || !user) return;
-    
     setImporting(true);
     try {
       const res = await axios.post(
@@ -145,654 +282,619 @@ const Margadarshak = () => {
       );
       toast.success(`Successfully imported ${res.data.count} items to UNNATI!`);
     } catch (error) {
-      console.error("Error importing roadmap:", error);
-      toast.error("Failed to import roadmap. Please try again.");
+      toast.error(formatApiError(error, "Failed to import roadmap. Please try again."));
+    } finally {
+      setImporting(false);
     }
-    setImporting(false);
   };
 
   return (
-    <div className="margadarshak-page" data-testid="margadarshak-page">
-      <div className="page-header">
-        <div className="container">
-          <Brain size={48} />
-          <h1 className="page-title" data-testid="page-title">MARGADARSHAK</h1>
-          <p className="page-subtitle">AI-Powered Career Path Generator & Counselor</p>
-        </div>
-      </div>
+    <div className="space-y-6" data-testid="margadarshak-page">
+      <PageHeader
+        eyebrow="Margadarshak • Career Guidance"
+        title="MARGADARSHAK"
+        subtitle="Combine deterministic eligibility scoring, structured 4-stage roadmaps, and AI career counseling."
+        icon={Brain}
+      />
 
-      <div className="container">
-        <Tabs value={activeTab} onValueChange={setActiveTab} className="tabs-container">
-          <TabsList className="tabs-list" data-testid="margadarshak-tabs">
-            <TabsTrigger value="form" data-testid="tab-form">Career Form</TabsTrigger>
-            <TabsTrigger value="chat" data-testid="tab-chat">AI Counselor</TabsTrigger>
-            <TabsTrigger value="results" disabled={!recommendations} data-testid="tab-results">Recommendations</TabsTrigger>
-            <TabsTrigger value="roadmap" disabled={!roadmap} data-testid="tab-roadmap">Roadmap</TabsTrigger>
-          </TabsList>
+      <Tabs value={activeTab} onValueChange={setActiveTab} className="w-full">
+        <TabsList
+          className="grid h-auto w-full grid-cols-2 gap-1.5 rounded-xl border border-[#E1E5E2] bg-white p-1.5 sm:inline-flex sm:w-auto sm:grid-cols-4"
+          data-testid="margadarshak-tabs"
+        >
+          <TabsTrigger
+            value="form"
+            data-testid="tab-form"
+            className="rounded-lg px-4 py-2 text-xs font-semibold data-[state=active]:bg-[#0D7377] data-[state=active]:text-white sm:text-sm"
+          >
+            Career Form
+          </TabsTrigger>
+          <TabsTrigger
+            value="chat"
+            data-testid="tab-chat"
+            className="rounded-lg px-4 py-2 text-xs font-semibold data-[state=active]:bg-[#0D7377] data-[state=active]:text-white sm:text-sm"
+          >
+            AI Counselor
+          </TabsTrigger>
+          <TabsTrigger
+            value="results"
+            disabled={!recommendations}
+            data-testid="tab-results"
+            className="rounded-lg px-4 py-2 text-xs font-semibold data-[state=active]:bg-[#0D7377] data-[state=active]:text-white sm:text-sm"
+          >
+            Recommendations
+          </TabsTrigger>
+          <TabsTrigger
+            value="roadmap"
+            disabled={!roadmap}
+            data-testid="tab-roadmap"
+            className="rounded-lg px-4 py-2 text-xs font-semibold data-[state=active]:bg-[#0D7377] data-[state=active]:text-white sm:text-sm"
+          >
+            Roadmap
+          </TabsTrigger>
+        </TabsList>
 
-          <TabsContent value="form" data-testid="form-content">
-            <Card>
-              <CardContent className="form-content">
-                <div className="form-top-row">
+        {/* TAB 1: CAREER PROFILE FORM */}
+        <TabsContent value="form" data-testid="form-content" className="mt-5">
+          <div className="grid gap-6 lg:grid-cols-12">
+            <div className="surface-card p-6 lg:col-span-8 space-y-6">
+              <div className="flex flex-col justify-between gap-3 border-b border-[#E1E5E2] pb-4 sm:flex-row sm:items-center">
+                <div>
+                  <h2 className="font-display text-xl font-bold text-[#021227]">
+                    Tell Us About Your Profile
+                  </h2>
+                  <p className="mt-0.5 text-sm text-[#667477]">
+                    Enter academic history, target domain, budget, and timeline for deterministic scoring.
+                  </p>
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={handleFillDemoData}
+                  className="shrink-0 border-[#B7D3CE] bg-[#DCE9E6] text-[#0D7377] hover:bg-[#CFE1DD]"
+                  data-testid="btn-fill-demo-data"
+                >
+                  <Sparkles className="h-4 w-4" aria-hidden="true" />
+                  <span>Fill Sample Profile</span>
+                </Button>
+              </div>
+
+              {formError && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-[#F0C1BF] bg-[#FCECEB] px-4 py-3 text-sm font-medium text-[#A22C28]"
+                >
+                  {formError}
+                </div>
+              )}
+
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label htmlFor="marks_10th">10th Marks (%)</Label>
+                  <Input
+                    id="marks_10th"
+                    name="marks_10th"
+                    type="number"
+                    min="0"
+                    max="100"
+                    placeholder="e.g. 88"
+                    value={formData.marks_10th}
+                    onChange={handleInputChange}
+                    data-testid="input-marks-10th"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="marks_12th">12th Marks (%)</Label>
+                  <Input
+                    id="marks_12th"
+                    name="marks_12th"
+                    type="number"
+                    min="0"
+                    max="100"
+                    placeholder="e.g. 84"
+                    value={formData.marks_12th}
+                    onChange={handleInputChange}
+                    data-testid="input-marks-12th"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="gpa">GPA / CGPA (out of 10)</Label>
+                  <Input
+                    id="gpa"
+                    name="gpa"
+                    type="number"
+                    step="0.1"
+                    min="0"
+                    max="10"
+                    placeholder="e.g. 8.2"
+                    value={formData.gpa}
+                    onChange={handleInputChange}
+                    data-testid="input-gpa"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="backlogs">Active Backlogs</Label>
+                  <Input
+                    id="backlogs"
+                    name="backlogs"
+                    type="number"
+                    min="0"
+                    max="50"
+                    placeholder="0"
+                    value={formData.backlogs}
+                    onChange={handleInputChange}
+                    data-testid="input-backlogs"
+                  />
+                </div>
+
+                <div className="space-y-1.5 sm:col-span-2">
+                  <Label htmlFor="domain">Preferred Domain / Field</Label>
+                  <Input
+                    id="domain"
+                    name="domain"
+                    placeholder="e.g., Data Science, Web Development, Cloud Computing"
+                    value={formData.domain}
+                    onChange={handleInputChange}
+                    data-testid="input-domain"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="budget">Upskilling Budget (₹)</Label>
+                  <Input
+                    id="budget"
+                    name="budget"
+                    type="number"
+                    min="0"
+                    placeholder="e.g. 50000"
+                    value={formData.budget}
+                    onChange={handleInputChange}
+                    data-testid="input-budget"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="time_availability">Time Available</Label>
+                  <Input
+                    id="time_availability"
+                    name="time_availability"
+                    placeholder="e.g., 6 months, 1 year"
+                    value={formData.time_availability}
+                    onChange={handleInputChange}
+                    data-testid="input-time"
+                  />
+                </div>
+
+                <div className="space-y-1.5 sm:col-span-2">
+                  <Label htmlFor="future_goals">Future Aspirations &amp; Interests</Label>
+                  <Textarea
+                    id="future_goals"
+                    name="future_goals"
+                    rows={3}
+                    placeholder="Describe your career goals, target companies, or preferred roles..."
+                    value={formData.future_goals}
+                    onChange={handleInputChange}
+                    data-testid="input-goals"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-3 pt-2 sm:flex-row">
+                <Button
+                  type="button"
+                  onClick={handleRecommendation}
+                  disabled={loading}
+                  className="bg-[#0D7377] text-white hover:bg-[#0A5C60]"
+                  data-testid="btn-recommend"
+                >
+                  {loading ? (
+                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Compass className="h-4 w-4" aria-hidden="true" />
+                  )}
+                  <span>Get Recommendations</span>
+                </Button>
+                <Button
+                  type="button"
+                  onClick={() => handleRoadmap(null)}
+                  disabled={loading}
+                  variant="outline"
+                  className="border-[#021227] bg-white text-[#021227] hover:border-[#0D7377] hover:bg-[#DCE9E6]/50 hover:text-[#0D7377]"
+                  data-testid="btn-roadmap"
+                >
+                  {loading ? (
+                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Layers className="h-4 w-4" aria-hidden="true" />
+                  )}
+                  <span>Generate 4-Stage Roadmap</span>
+                </Button>
+              </div>
+            </div>
+
+            {/* Guidance Context Panel */}
+            <aside className="space-y-4 lg:col-span-4">
+              <div className="surface-card p-6 space-y-4">
+                <span className="text-xs font-semibold uppercase tracking-[0.12em] text-[#0D7377]">
+                  How Scoring Works
+                </span>
+                <h3 className="font-display text-lg font-bold text-[#021227]">
+                  Deterministic Career Evaluation
+                </h3>
+                <p className="text-sm leading-relaxed text-[#667477]">
+                  Margadarshak evaluates every role in the catalog against your academic eligibility, interest domain alignment, skill coverage, and location fit.
+                </p>
+                <ul className="space-y-2.5 border-t border-[#E1E5E2] pt-4 text-xs text-[#2E3B3F]">
+                  <li className="flex items-start gap-2">
+                    <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[#0D7377]" aria-hidden="true" />
+                    <span>Returns your top 3 ranked career matches with match scores.</span>
+                  </li>
+                  <li className="flex items-start gap-2">
+                    <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[#0D7377]" aria-hidden="true" />
+                    <span>Builds a 4-stage roadmap: Foundation, Learning, Projects, and Job Preparation.</span>
+                  </li>
+                  <li className="flex items-start gap-2">
+                    <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[#0D7377]" aria-hidden="true" />
+                    <span>Imports directly into Unnati for live milestone tracking.</span>
+                  </li>
+                </ul>
+              </div>
+            </aside>
+          </div>
+        </TabsContent>
+
+        {/* TAB 2: AI COUNSELOR */}
+        <TabsContent value="chat" data-testid="chat-content" className="mt-5">
+          <div className="grid gap-6 lg:grid-cols-12">
+            {/* Conversational Workspace */}
+            <div className="surface-card flex h-[620px] flex-col overflow-hidden lg:col-span-8">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E1E5E2] bg-[#FAF8F3] px-5 py-3.5">
+                <div className="flex items-center gap-2.5">
+                  <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#0D7377] text-white">
+                    <Brain className="h-4 w-4" aria-hidden="true" />
+                  </div>
                   <div>
-                    <h2>Tell Us About Yourself</h2>
-                    <p className="subtitle">Enter your academic marks and career preferences for deterministic scoring</p>
-                  </div>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    onClick={handleFillDemoData}
-                    className="demo-fill-btn"
-                    data-testid="btn-fill-demo-data"
-                  >
-                    <Sparkles size={16} /> Fill Sample Profile
-                  </Button>
-                </div>
-
-                <div className="form-grid">
-                  <div className="form-group">
-                    <Label htmlFor="marks_10th">10th Marks (%)</Label>
-                    <Input
-                      id="marks_10th"
-                      name="marks_10th"
-                      type="number"
-                      placeholder="e.g. 88"
-                      value={formData.marks_10th}
-                      onChange={handleInputChange}
-                      data-testid="input-marks-10th"
-                    />
-                  </div>
-                  <div className="form-group">
-                    <Label htmlFor="marks_12th">12th Marks (%)</Label>
-                    <Input
-                      id="marks_12th"
-                      name="marks_12th"
-                      type="number"
-                      placeholder="e.g. 84"
-                      value={formData.marks_12th}
-                      onChange={handleInputChange}
-                      data-testid="input-marks-12th"
-                    />
-                  </div>
-                  <div className="form-group">
-                    <Label htmlFor="gpa">GPA / CGPA (out of 10)</Label>
-                    <Input
-                      id="gpa"
-                      name="gpa"
-                      type="number"
-                      step="0.1"
-                      placeholder="e.g. 8.2"
-                      value={formData.gpa}
-                      onChange={handleInputChange}
-                      data-testid="input-gpa"
-                    />
-                  </div>
-                  <div className="form-group">
-                    <Label htmlFor="backlogs">Active Backlogs</Label>
-                    <Input
-                      id="backlogs"
-                      name="backlogs"
-                      type="number"
-                      placeholder="0"
-                      value={formData.backlogs}
-                      onChange={handleInputChange}
-                      data-testid="input-backlogs"
-                    />
-                  </div>
-                  <div className="form-group full-width">
-                    <Label htmlFor="domain">Preferred Domain / Field</Label>
-                    <Input
-                      id="domain"
-                      name="domain"
-                      placeholder="e.g., Data Science, Web Development, Cloud Computing"
-                      value={formData.domain}
-                      onChange={handleInputChange}
-                      data-testid="input-domain"
-                    />
-                  </div>
-                  <div className="form-group">
-                    <Label htmlFor="budget">Upskilling Budget (₹)</Label>
-                    <Input
-                      id="budget"
-                      name="budget"
-                      type="number"
-                      placeholder="e.g. 50000"
-                      value={formData.budget}
-                      onChange={handleInputChange}
-                      data-testid="input-budget"
-                    />
-                  </div>
-                  <div className="form-group">
-                    <Label htmlFor="time_availability">Time Available</Label>
-                    <Input
-                      id="time_availability"
-                      name="time_availability"
-                      placeholder="e.g., 6 months, 1 year"
-                      value={formData.time_availability}
-                      onChange={handleInputChange}
-                      data-testid="input-time"
-                    />
-                  </div>
-                  <div className="form-group full-width">
-                    <Label htmlFor="future_goals">Future Aspirations & Interests</Label>
-                    <Textarea
-                      id="future_goals"
-                      name="future_goals"
-                      placeholder="Describe your career goals, target companies or roles..."
-                      value={formData.future_goals}
-                      onChange={handleInputChange}
-                      data-testid="input-goals"
-                    />
+                    <p className="text-sm font-semibold text-[#021227]">
+                      Margdarshak Career Counselor
+                    </p>
+                    <p className="text-[11px] text-[#667477]">
+                      Guided by Sankalp catalog &amp; AI intelligence
+                    </p>
                   </div>
                 </div>
-                <div className="form-actions">
-                  <Button onClick={handleRecommendation} disabled={loading} data-testid="btn-recommend">
-                    {loading ? <Loader className="spin" /> : 'Get Recommendations'}
-                  </Button>
-                  <Button onClick={handleRoadmap} disabled={loading} variant="secondary" data-testid="btn-roadmap">
-                    {loading ? <Loader className="spin" /> : 'Generate Roadmap'}
-                  </Button>
-                </div>
-              </CardContent>
-            </Card>
-          </TabsContent>
-
-          <TabsContent value="chat" data-testid="chat-content">
-            <Card className="chat-card">
-              <CardContent className="chat-container">
                 {user?.is_guest && (
-                  <div className="chat-sandbox-notice" data-testid="chat-sandbox-notice">
-                    <Sparkles size={14} />
-                    <span>Demo Mode AI Counselor • Powered by Grok (xAI) / Google Gemini • Limit: 5 questions/session</span>
+                  <span
+                    className="inline-flex items-center gap-1.5 rounded-full border border-[#B7D3CE] bg-[#DCE9E6] px-3 py-1 text-xs font-semibold text-[#0D7377]"
+                    data-testid="chat-sandbox-notice"
+                  >
+                    <Sparkles className="h-3.5 w-3.5 text-[#0D7377]" aria-hidden="true" />
+                    <span>Guest Limit: 5 questions / session</span>
+                  </span>
+                )}
+              </div>
+
+              <div
+                className="flex-1 space-y-4 overflow-y-auto p-5 sankalp-scroll bg-[#F5F2EA]/50"
+                data-testid="chat-messages"
+              >
+                {chatMessages.length === 0 ? (
+                  <div className="flex h-full flex-col items-center justify-center text-center px-4">
+                    <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-[#DCE9E6] text-[#0D7377]">
+                      <MessageSquare className="h-6 w-6" aria-hidden="true" />
+                    </div>
+                    <h3 className="font-display text-xl font-bold text-[#021227]">
+                      Ask your career counselor
+                    </h3>
+                    <p className="mt-1 max-w-md text-sm text-[#667477]">
+                      Explore role comparisons, skill sequencing, portfolio projects, or interview preparation strategies.
+                    </p>
+                    <div className="mt-5 flex flex-wrap justify-center gap-2">
+                      {STARTER_PROMPTS.map((prompt) => (
+                        <button
+                          key={prompt}
+                          type="button"
+                          onClick={() => sendChatMessage(prompt)}
+                          className="rounded-full border border-[#B7D3CE] bg-white px-3.5 py-1.5 text-xs font-medium text-[#0D7377] transition-colors hover:bg-[#DCE9E6]/60"
+                        >
+                          {prompt}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ) : (
+                  chatMessages.map((msg, idx) => {
+                    const isUser = msg.role === "user";
+                    return (
+                      <div
+                        key={idx}
+                        data-testid={`chat-message-${idx}`}
+                        className={`flex ${isUser ? "justify-end" : "justify-start"}`}
+                      >
+                        <div
+                          className={
+                            isUser
+                              ? "max-w-[82%] rounded-2xl rounded-br-sm bg-[#0D7377] px-4 py-3 text-sm text-white shadow-soft"
+                              : "max-w-[88%] rounded-2xl rounded-bl-sm border border-[#E1E5E2] bg-white px-5 py-4 shadow-soft"
+                          }
+                        >
+                          <div className="mb-1 flex items-center justify-between gap-3">
+                            <span
+                              className={`text-[10px] font-bold uppercase tracking-wider ${
+                                isUser ? "text-[#DCE9E6]" : "text-[#0D7377]"
+                              }`}
+                            >
+                              {isUser ? "You" : "Margadarshak"}
+                            </span>
+                            {!isUser && msg.provider && (
+                              <span className="text-[10px] font-medium text-[#667477]">
+                                {msg.provider}
+                              </span>
+                            )}
+                          </div>
+                          {isUser ? (
+                            <p className="leading-relaxed">{msg.content}</p>
+                          ) : (
+                            <FormattedCounselorMessage text={msg.content} />
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+
+                {chatLoading && (
+                  <div className="flex justify-start">
+                    <div className="flex items-center gap-2 rounded-2xl border border-[#E1E5E2] bg-white px-4 py-3 text-sm text-[#667477] shadow-soft">
+                      <Loader2 className="h-4 w-4 animate-spin text-[#0D7377]" aria-hidden="true" />
+                      <span>Consulting career intelligence...</span>
+                    </div>
                   </div>
                 )}
-                <div className="chat-messages" data-testid="chat-messages">
-                  {chatMessages.length === 0 && (
-                    <div className="chat-welcome">
-                      <Brain size={48} />
-                      <h3>Hi! I'm your Margdarshak AI Counselor</h3>
-                      <p>Ask about career options, domain requirements, interview preparation, or learning roadmaps!</p>
-                    </div>
-                  )}
-                  {chatMessages.map((msg, idx) => (
-                    <div key={idx} className={`chat-message ${msg.role}`} data-testid={`chat-message-${idx}`}>
-                      <div className="message-content">
-                        {msg.content}
-                        {msg.provider && (
-                          <div className="msg-provider-tag">
-                            <span>Source: {msg.provider}</span>
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  ))}
-                  {chatLoading && (
-                    <div className="chat-message assistant">
-                      <div className="message-content">Consulting career intelligence...</div>
-                    </div>
-                  )}
-                </div>
-                <div className="chat-input-area">
-                  <Input
-                    value={chatInput}
-                    onChange={(e) => setChatInput(e.target.value)}
-                    onKeyPress={(e) => e.key === 'Enter' && handleChat()}
-                    placeholder="Ask Margdarshak anything (e.g. How to break into Data Science?)"
-                    data-testid="chat-input"
-                  />
-                  <Button onClick={handleChat} disabled={chatLoading} data-testid="btn-send-chat">
-                    <Send size={20} />
-                  </Button>
-                </div>
-              </CardContent>
-            </Card>
-          </TabsContent>
+                <div ref={chatEndRef} />
+              </div>
 
-          <TabsContent value="results" data-testid="results-content">
-            {recommendations && (
-              <div className="results-container">
-                <h2>Top Career Recommendations</h2>
-                <div className="recommendations-grid">
-                  {recommendations.recommendations.map((rec, idx) => (
-                    <Card key={idx} className="recommendation-card" data-testid={`recommendation-${idx}`}>
-                      <CardContent>
-                        <div className="match-score">{rec.match_percentage}% Match</div>
-                        <h3>{rec.job.job_title}</h3>
-                        <p className="category">{rec.job.category}</p>
-                        <div className="job-info">
-                          <span>₹{(rec.job.avg_salary / 100000).toFixed(1)}L/year</span>
-                          <span className={`demand ${rec.job.demand_level?.toLowerCase()}`}>
-                            {rec.job.demand_level} Demand
-                          </span>
-                        </div>
-                        <div className="skills">
-                          {rec.job.skills_required?.slice(0, 3).map((skill, sidx) => (
-                            <span key={sidx} className="badge">{skill}</span>
-                          ))}
-                        </div>
-                      </CardContent>
-                    </Card>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  sendChatMessage(chatInput);
+                }}
+                className="flex items-center gap-2.5 border-t border-[#E1E5E2] bg-white p-4"
+              >
+                <Input
+                  value={chatInput}
+                  onChange={(e) => setChatInput(e.target.value)}
+                  placeholder="Ask Margadarshak anything (e.g. How to break into Data Science?)"
+                  aria-label="Ask Margadarshak a career question"
+                  className="h-11 bg-[#FAF8F3] border-[#E1E5E2]"
+                  data-testid="chat-input"
+                />
+                <Button
+                  type="submit"
+                  disabled={chatLoading || !chatInput.trim()}
+                  className="h-11 bg-[#0D7377] px-5 text-white hover:bg-[#0A5C60]"
+                  data-testid="btn-send-chat"
+                  aria-label="Send message"
+                >
+                  <Send className="h-4 w-4" aria-hidden="true" />
+                </Button>
+              </form>
+            </div>
+
+            <aside className="space-y-4 lg:col-span-4">
+              <div className="surface-card p-5 space-y-3">
+                <h3 className="font-display text-lg font-bold text-[#021227]">
+                  Suggested Topics
+                </h3>
+                <p className="text-xs text-[#667477]">
+                  Click any prompt to ask the counselor directly:
+                </p>
+                <div className="space-y-2">
+                  {STARTER_PROMPTS.map((prompt) => (
+                    <button
+                      key={prompt}
+                      type="button"
+                      onClick={() => sendChatMessage(prompt)}
+                      className="flex w-full items-center justify-between gap-2 rounded-xl border border-[#E1E5E2] bg-[#FAF8F3] px-3.5 py-2.5 text-left text-xs font-medium text-[#021227] transition-colors hover:border-[#0D7377]/45 hover:bg-[#DCE9E6]/50"
+                    >
+                      <span>{prompt}</span>
+                      <ArrowRight className="h-3.5 w-3.5 shrink-0 text-[#0D7377]" aria-hidden="true" />
+                    </button>
                   ))}
                 </div>
               </div>
-            )}
-          </TabsContent>
+            </aside>
+          </div>
+        </TabsContent>
 
-          <TabsContent value="roadmap" data-testid="roadmap-content">
-            {roadmap && (
-              <div className="roadmap-container">
-                <div className="roadmap-header">
-                  <div>
-                    <h2>Career Roadmap: {roadmap.career}</h2>
-                    <p className="roadmap-duration">Total Duration: {roadmap.total_duration_months} months</p>
-                  </div>
-                  <Button 
-                    onClick={handleImportToUnnati} 
-                    disabled={importing}
-                    data-testid="btn-import-to-unnati"
-                    className="import-unnati-btn"
+        {/* TAB 3: TOP RECOMMENDATIONS */}
+        <TabsContent value="results" data-testid="results-content" className="mt-5">
+          {recommendations ? (
+            <div className="space-y-5">
+              <div className="surface-card flex flex-wrap items-center justify-between gap-4 p-5">
+                <div>
+                  <span className="text-xs font-semibold uppercase tracking-[0.12em] text-[#0D7377]">
+                    Top Career Suggestions
+                  </span>
+                  <h2 className="font-display text-2xl font-bold text-[#021227]">
+                    Recommended Roles for Your Profile
+                  </h2>
+                </div>
+                {recommendations.academic_score !== undefined && (
+                  <StatusBadge variant="teal" icon={Award}>
+                    Academic Eligibility Score: {recommendations.academic_score} / 10
+                  </StatusBadge>
+                )}
+              </div>
+
+              <div className="grid gap-5 md:grid-cols-3">
+                {recommendations.recommendations.map((rec, idx) => (
+                  <article
+                    key={idx}
+                    data-testid={`recommendation-${idx}`}
+                    className="surface-card flex flex-col justify-between p-6 border-t-4 border-t-[#0D7377]"
                   >
-                    <Download size={20} />
-                    {importing ? 'Importing...' : 'Import to UNNATI'}
-                  </Button>
+                    <div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="rounded-full bg-[#0D7377] px-3 py-1 text-xs font-bold text-white tabular-nums">
+                          {rec.match_percentage}% Match
+                        </span>
+                        <StatusBadge
+                          variant={rec.job.demand_level === "High" ? "teal" : "neutral"}
+                        >
+                          {rec.job.demand_level} Demand
+                        </StatusBadge>
+                      </div>
+
+                      <h3 className="mt-4 font-display text-xl font-bold text-[#021227]">
+                        {rec.job.job_title}
+                      </h3>
+                      <p className="mt-1 text-xs font-medium text-[#667477]">
+                        {rec.job.category}
+                      </p>
+
+                      <div className="mt-4 flex items-center justify-between rounded-xl bg-[#FAF8F3] px-3.5 py-2.5 text-sm">
+                        <span className="text-[#667477]">Avg. Salary</span>
+                        <span className="font-bold text-[#021227] tabular-nums">
+                          ₹{(rec.job.avg_salary / 100000).toFixed(1)}L / yr
+                        </span>
+                      </div>
+
+                      <div className="mt-4 flex flex-wrap gap-1.5">
+                        {rec.job.skills_required?.slice(0, 4).map((skill, sidx) => (
+                          <StatusBadge key={sidx} variant="neutral">
+                            {skill}
+                          </StatusBadge>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="mt-5 pt-3 border-t border-[#E1E5E2]">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        onClick={() => handleRoadmap(rec.job.job_title)}
+                        className="w-full border-[#021227] bg-white text-[#021227] hover:border-[#0D7377] hover:bg-[#DCE9E6]/50 hover:text-[#0D7377]"
+                      >
+                        <span>Build Roadmap for Role</span>
+                        <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                      </Button>
+                    </div>
+                  </article>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <EmptyState
+              icon={Compass}
+              title="No recommendations generated yet"
+              description="Complete the Career Form and click Get Recommendations."
+            />
+          )}
+        </TabsContent>
+
+        {/* TAB 4: 4-STAGE ROADMAP */}
+        <TabsContent value="roadmap" data-testid="roadmap-content" className="mt-5">
+          {roadmap ? (
+            <div className="space-y-6">
+              <div className="surface-card flex flex-col justify-between gap-4 p-6 sm:flex-row sm:items-center">
+                <div>
+                  <span className="text-xs font-semibold uppercase tracking-[0.12em] text-[#0D7377]">
+                    Personalized 4-Stage Plan
+                  </span>
+                  <h2 className="mt-1 font-display text-2xl font-bold text-[#021227]">
+                    Career Roadmap: {roadmap.career}
+                  </h2>
+                  <p className="mt-1 inline-flex items-center gap-1.5 text-sm text-[#667477]">
+                    <Clock className="h-4 w-4 text-[#0D7377]" aria-hidden="true" />
+                    <span>Total Duration: {roadmap.total_duration_months} months</span>
+                  </p>
                 </div>
-                <div className="roadmap-timeline">
-                  {roadmap.levels.map((level, idx) => (
-                    <div key={idx} className="timeline-item" data-testid={`roadmap-level-${idx}`}>
-                      <h3>{level.level}</h3>
-                      <p className="duration">{level.duration_weeks} weeks</p>
-                      <div className="roadmap-section">
-                        <h4>Skills to Learn</h4>
-                        <div className="skills-list">
+
+                <Button
+                  onClick={handleImportToUnnati}
+                  disabled={importing}
+                  data-testid="btn-import-to-unnati"
+                  className="bg-[#0D7377] text-white hover:bg-[#0A5C60]"
+                >
+                  <Download className="h-4 w-4" aria-hidden="true" />
+                  <span>{importing ? "Importing..." : "Import to UNNATI"}</span>
+                </Button>
+              </div>
+
+              <div className="relative space-y-5 pl-6 before:absolute before:bottom-3 before:left-2.5 before:top-3 before:w-0.5 before:bg-[#B7D3CE]">
+                {roadmap.levels.map((level, idx) => (
+                  <div
+                    key={idx}
+                    data-testid={`roadmap-level-${idx}`}
+                    className="surface-card relative p-6"
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="absolute -left-[22px] top-7 flex h-4 w-4 items-center justify-center rounded-full border-2 border-white bg-[#0D7377]"
+                    />
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E1E5E2] pb-3">
+                      <h3 className="font-display text-xl font-bold text-[#021227]">
+                        {level.level}
+                      </h3>
+                      <StatusBadge variant="teal" icon={Clock}>
+                        {level.duration_weeks} weeks
+                      </StatusBadge>
+                    </div>
+
+                    <div className="mt-4 grid gap-5 md:grid-cols-3">
+                      <div>
+                        <h4 className="text-xs font-semibold uppercase tracking-wider text-[#021227]">
+                          Skills to Learn
+                        </h4>
+                        <div className="mt-2 flex flex-wrap gap-1.5">
                           {level.skills.map((skill, sidx) => (
-                            <span key={sidx} className="badge badge-primary">{skill}</span>
+                            <StatusBadge key={sidx} variant="teal">
+                              {skill}
+                            </StatusBadge>
                           ))}
                         </div>
                       </div>
-                      <div className="roadmap-section">
-                        <h4>Courses</h4>
-                        <ul>
+
+                      <div>
+                        <h4 className="text-xs font-semibold uppercase tracking-wider text-[#021227]">
+                          Courses
+                        </h4>
+                        <ul className="mt-2 space-y-1.5 text-sm text-[#2E3B3F]">
                           {level.courses.map((course, cidx) => (
-                            <li key={cidx}>{course}</li>
+                            <li key={cidx} className="flex items-start gap-2">
+                              <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-[#0D7377]" />
+                              <span>{course}</span>
+                            </li>
                           ))}
                         </ul>
                       </div>
-                      <div className="roadmap-section">
-                        <h4>Projects</h4>
-                        <ul>
+
+                      <div>
+                        <h4 className="text-xs font-semibold uppercase tracking-wider text-[#021227]">
+                          Projects
+                        </h4>
+                        <ul className="mt-2 space-y-1.5 text-sm text-[#2E3B3F]">
                           {level.projects.map((proj, pidx) => (
-                            <li key={pidx}>{proj}</li>
+                            <li key={pidx} className="flex items-start gap-2">
+                              <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-[#021227]" />
+                              <span>{proj}</span>
+                            </li>
                           ))}
                         </ul>
                       </div>
                     </div>
-                  ))}
-                </div>
+                  </div>
+                ))}
               </div>
-            )}
-          </TabsContent>
-        </Tabs>
-      </div>
-
-      <style jsx>{`
-        .margadarshak-page {
-          min-height: 100vh;
-          padding-bottom: 3rem;
-          background: #f8fafc;
-        }
-
-        .page-header {
-          background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-          color: white;
-          padding: 3rem 2rem;
-          text-align: center;
-        }
-
-        .page-title {
-          font-size: 2.5rem;
-          font-weight: 700;
-          margin: 1rem 0 0.5rem;
-        }
-
-        .page-subtitle {
-          font-size: 1.125rem;
-          opacity: 0.9;
-        }
-
-        .container {
-          max-width: 1400px;
-          margin: 0 auto;
-          padding: 2rem;
-        }
-
-        .tabs-container {
-          margin-top: 2rem;
-        }
-
-        .form-top-row {
-          display: flex;
-          justify-content: space-between;
-          align-items: flex-start;
-          flex-wrap: wrap;
-          gap: 1rem;
-          margin-bottom: 1.5rem;
-        }
-
-        .demo-fill-btn {
-          border-color: #6366f1;
-          color: #4f46e5;
-          font-weight: 600;
-          background: #eef2ff;
-          display: inline-flex;
-          align-items: center;
-          gap: 0.5rem;
-          transition: all 0.2s ease;
-        }
-
-        .demo-fill-btn:hover {
-          background: #e0e7ff;
-          color: #3730a3;
-        }
-
-        .subtitle {
-          color: #6b7280;
-          font-size: 0.95rem;
-          margin-top: 0.25rem;
-        }
-
-        .form-content {
-          padding: 2rem;
-        }
-
-        .form-grid {
-          display: grid;
-          grid-template-columns: repeat(2, 1fr);
-          gap: 1.5rem;
-          margin-top: 1rem;
-        }
-
-        .full-width {
-          grid-column: 1 / -1;
-        }
-
-        .form-group {
-          display: flex;
-          flex-direction: column;
-          gap: 0.5rem;
-        }
-
-        .form-actions {
-          display: flex;
-          gap: 1rem;
-          margin-top: 2rem;
-        }
-
-        .chat-card {
-          min-height: 500px;
-        }
-
-        .chat-container {
-          padding: 2rem;
-          display: flex;
-          flex-direction: column;
-          height: 600px;
-        }
-
-        .chat-sandbox-notice {
-          display: flex;
-          align-items: center;
-          gap: 0.5rem;
-          background: #fef3c7;
-          border: 1px solid #fde68a;
-          color: #92400e;
-          font-size: 0.82rem;
-          font-weight: 600;
-          padding: 0.5rem 1rem;
-          border-radius: 8px;
-          margin-bottom: 1rem;
-        }
-
-        .chat-messages {
-          flex: 1;
-          overflow-y: auto;
-          display: flex;
-          flex-direction: column;
-          gap: 1rem;
-          padding-right: 0.5rem;
-        }
-
-        .chat-welcome {
-          text-align: center;
-          margin: auto;
-          color: #6b7280;
-        }
-
-        .chat-message {
-          display: flex;
-          max-width: 80%;
-        }
-
-        .chat-message.user {
-          margin-left: auto;
-        }
-
-        .chat-message.assistant {
-          margin-right: auto;
-        }
-
-        .chat-message.user .message-content {
-          background: #667eea;
-          color: white;
-          border-radius: 18px 18px 4px 18px;
-        }
-
-        .chat-message.assistant .message-content {
-          background: #f1f5f9;
-          color: #1a1a2e;
-          border-radius: 18px 18px 18px 4px;
-          white-space: pre-wrap;
-        }
-
-        .message-content {
-          padding: 1rem 1.25rem;
-          font-size: 0.95rem;
-          line-height: 1.5;
-        }
-
-        .msg-provider-tag {
-          margin-top: 0.5rem;
-          font-size: 0.72rem;
-          color: #64748b;
-          font-style: italic;
-          border-top: 1px dashed rgba(0, 0, 0, 0.1);
-          padding-top: 0.35rem;
-        }
-
-        .chat-input-area {
-          display: flex;
-          gap: 0.75rem;
-          margin-top: 1rem;
-        }
-
-        .results-container {
-          padding: 2rem 0;
-        }
-
-        .recommendations-grid {
-          display: grid;
-          grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-          gap: 1.5rem;
-          margin-top: 1.5rem;
-        }
-
-        .recommendation-card {
-          border-left: 4px solid #667eea;
-          transition: transform 0.2s ease;
-        }
-
-        .recommendation-card:hover {
-          transform: translateY(-4px);
-        }
-
-        .match-score {
-          display: inline-block;
-          background: #667eea;
-          color: white;
-          padding: 0.25rem 0.75rem;
-          border-radius: 50px;
-          font-size: 0.875rem;
-          font-weight: 600;
-          margin-bottom: 0.75rem;
-        }
-
-        .category {
-          color: #6b7280;
-          font-size: 0.875rem;
-          margin-bottom: 0.75rem;
-        }
-
-        .job-info {
-          display: flex;
-          justify-content: space-between;
-          font-size: 0.875rem;
-          font-weight: 600;
-          margin-bottom: 1rem;
-        }
-
-        .demand.high { color: #10b981; }
-        .demand.medium { color: #f59e0b; }
-
-        .skills {
-          display: flex;
-          flex-wrap: wrap;
-          gap: 0.5rem;
-          margin-top: 1rem;
-        }
-
-        .badge {
-          background: #eef2ff;
-          color: #4f46e5;
-          padding: 0.25rem 0.5rem;
-          border-radius: 4px;
-          font-size: 0.75rem;
-          font-weight: 600;
-        }
-
-        .badge-primary {
-          background: #667eea20;
-          color: #667eea;
-        }
-
-        .roadmap-container {
-          padding: 2rem 0;
-        }
-
-        .roadmap-header {
-          display: flex;
-          justify-content: space-between;
-          align-items: flex-start;
-          margin-bottom: 2rem;
-          flex-wrap: wrap;
-          gap: 1rem;
-        }
-
-        .roadmap-duration {
-          color: #6b7280;
-          margin-bottom: 0;
-          margin-top: 0.25rem;
-        }
-
-        .import-unnati-btn {
-          background: linear-gradient(135deg, #10b981 0%, #059669 100%);
-          color: white;
-          font-weight: 600;
-          display: inline-flex;
-          align-items: center;
-          gap: 0.5rem;
-        }
-
-        .roadmap-timeline {
-          display: flex;
-          flex-direction: column;
-          gap: 1.5rem;
-        }
-
-        .timeline-item {
-          background: white;
-          padding: 1.5rem;
-          border-radius: 12px;
-          border: 1px solid #e2e8f0;
-          border-left: 4px solid #667eea;
-        }
-
-        .timeline-item h3 {
-          font-size: 1.25rem;
-          color: #1e293b;
-          margin-bottom: 0.25rem;
-        }
-
-        .timeline-item .duration {
-          color: #64748b;
-          font-size: 0.875rem;
-          font-weight: 600;
-        }
-
-        .roadmap-section {
-          margin: 1.25rem 0;
-        }
-
-        .roadmap-section h4 {
-          font-size: 0.95rem;
-          margin-bottom: 0.5rem;
-          color: #667eea;
-          font-weight: 600;
-        }
-
-        .skills-list {
-          display: flex;
-          flex-wrap: wrap;
-          gap: 0.5rem;
-        }
-
-        .roadmap-section ul {
-          list-style: none;
-          padding: 0;
-        }
-
-        .roadmap-section li {
-          padding: 0.35rem 0;
-          padding-left: 1.25rem;
-          position: relative;
-          color: #334155;
-          font-size: 0.9rem;
-        }
-
-        .roadmap-section li::before {
-          content: '•';
-          position: absolute;
-          left: 0;
-          color: #667eea;
-          font-weight: bold;
-        }
-
-        .spin {
-          animation: spin 1s linear infinite;
-        }
-
-        @keyframes spin {
-          to { transform: rotate(360deg); }
-        }
-
-        @media (max-width: 768px) {
-          .form-grid {
-            grid-template-columns: 1fr;
-          }
-
-          .form-actions {
-            flex-direction: column;
-          }
-        }
-      `}</style>
+            </div>
+          ) : (
+            <EmptyState
+              icon={Layers}
+              title="No roadmap generated yet"
+              description="Complete the Career Form and click Generate 4-Stage Roadmap."
+            />
+          )}
+        </TabsContent>
+      </Tabs>
     </div>
   );
 };

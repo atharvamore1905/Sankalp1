@@ -1,6 +1,7 @@
 {
   "name": "sankalp-app",
   "version": "1.0.0",
+  "license": "Apache-2.0",
   "private": true,
   "scripts": {
     "build": "cd frontend && npm install --legacy-peer-deps && npm run build"

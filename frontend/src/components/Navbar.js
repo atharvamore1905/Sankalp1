@@ -1,8 +1,10 @@
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useState } from "react";
-import { Menu, X, LogOut, User, Shield, Sparkles } from "lucide-react";
+import { Menu, X, LogOut, User, Shield, Sparkles, ArrowRight, LayoutDashboard } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 import { Button } from "@/components/ui/button";
+import { BrandMark } from "@/components/ds";
+import { cn } from "@/lib/utils";
 
 const Navbar = () => {
   const [isOpen, setIsOpen] = useState(false);
@@ -11,8 +13,9 @@ const Navbar = () => {
   const { user, logout } = useAuth();
 
   const handleLogout = async () => {
+    setIsOpen(false);
     await logout();
-    navigate('/');
+    navigate("/");
   };
 
   const publicLinks = [
@@ -21,278 +24,231 @@ const Navbar = () => {
     { name: "Drishtikon", path: "/drishtikon" },
   ];
 
-  const privateLinks = [
+  const workspaceLinks = [
+    { name: "Dashboard", path: "/dashboard" },
     { name: "Margadarshak", path: "/margadarshak" },
     { name: "Samarthya", path: "/samarthya" },
     { name: "Unnati", path: "/unnati" },
     { name: "Sahyog", path: "/sahyog" },
   ];
 
-  const navLinks = user ? [...publicLinks, ...privateLinks] : publicLinks;
+  const navLinks = publicLinks;
+  const mobileNavLinks = user ? [...publicLinks, ...workspaceLinks] : publicLinks;
 
   return (
-    <nav className="navbar" data-testid="main-navbar">
-      <div className="navbar-container">
-        <Link to="/" className="navbar-logo" data-testid="navbar-logo">
-          <img src="/logo.png" alt="Sankalp Logo" className="logo-img" />
+    <header className="sticky top-0 z-50 border-b border-[#E1E5E2] bg-[#FAF8F3]/95 backdrop-blur-md" data-testid="main-navbar">
+      <div className="container-shell flex h-[68px] items-center justify-between gap-4">
+        <Link
+          to="/"
+          className="shrink-0 rounded-lg py-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0D7377]"
+          data-testid="navbar-logo"
+          onClick={() => setIsOpen(false)}
+        >
+          <BrandMark size="md" />
         </Link>
 
-        <div className={`nav-menu ${isOpen ? 'active' : ''}`}>
-          {navLinks.map((link) => (
-            <Link
-              key={link.path}
-              to={link.path}
-              className={`nav-link ${location.pathname === link.path ? 'active' : ''}`}
-              data-testid={`nav-link-${link.name.toLowerCase()}`}
-              onClick={() => setIsOpen(false)}
-            >
-              {link.name}
-            </Link>
-          ))}
-        </div>
+        {/* Desktop Primary Navigation */}
+        <nav aria-label="Primary" className="hidden items-center gap-1 lg:flex">
+          {navLinks.map((link) => {
+            const isActive = location.pathname === link.path;
+            return (
+              <Link
+                key={link.path}
+                to={link.path}
+                data-testid={`nav-link-${link.name.toLowerCase()}`}
+                className={cn(
+                  "relative rounded-lg px-3.5 py-2 text-sm font-medium transition-colors whitespace-nowrap",
+                  isActive
+                    ? "bg-[#DCE9E6] font-semibold text-[#0D7377]"
+                    : "text-[#021227]/80 hover:bg-[#DCE9E6]/50 hover:text-[#021227]"
+                )}
+              >
+                {link.name}
+                {isActive && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute inset-x-3 -bottom-[1px] h-[2px] rounded-full bg-[#0D7377]"
+                  />
+                )}
+              </Link>
+            );
+          })}
+        </nav>
 
-        <div className="nav-auth">
+        {/* Desktop Auth Actions */}
+        <div className="hidden shrink-0 items-center gap-2.5 lg:flex">
           {user ? (
             <>
               {user.is_guest && (
-                <div className="demo-indicator-pill" data-testid="navbar-demo-pill" title="Demo Mode Active — session is isolated">
-                  <Sparkles size={14} className="sparkle-anim" />
+                <span
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-[#B7D3CE] bg-[#DCE9E6] px-3 py-1 text-xs font-semibold text-[#0D7377]"
+                  data-testid="navbar-demo-pill"
+                  title="Demo Mode Active — session is isolated"
+                >
+                  <Sparkles className="h-3.5 w-3.5 text-[#0D7377]" aria-hidden="true" />
                   <span>Demo Mode</span>
-                </div>
+                </span>
               )}
               {user.is_guest && (
                 <Button
+                  asChild
                   variant="outline"
-                  onClick={() => navigate('/signup')}
+                  size="sm"
+                  className="border-[#0D7377]/45 bg-white text-[#0D7377] hover:bg-[#DCE9E6]/50"
                   data-testid="btn-demo-save-progress"
-                  className="save-progress-nav-btn"
-                  title="Create an account to save your progress permanently"
                 >
-                  Save Progress
+                  <Link to="/signup">Save Progress</Link>
                 </Button>
               )}
-              <Button 
-                variant="ghost" 
-                onClick={() => navigate('/dashboard')}
+              <Button
+                asChild
+                variant="outline"
+                size="sm"
+                className="border-[#E1E5E2] bg-white text-[#021227] hover:border-[#0D7377]/45 hover:bg-[#DCE9E6]/40"
                 data-testid="btn-dashboard"
-                className="user-btn"
               >
-                <User size={18} />
-                <span>{user.name}</span>
+                <Link to="/dashboard">
+                  <LayoutDashboard className="h-4 w-4 text-[#0D7377]" aria-hidden="true" />
+                  <span>{user.name}</span>
+                </Link>
               </Button>
-              <Button 
-                variant="ghost" 
+              <Button
+                variant="ghost"
+                size="icon"
                 onClick={handleLogout}
                 data-testid="btn-logout"
+                aria-label="Log out"
                 title="Log out"
+                className="text-[#667477] hover:bg-[#FCECEB] hover:text-[#A22C28]"
               >
-                <LogOut size={18} />
+                <LogOut className="h-4 w-4" aria-hidden="true" />
               </Button>
             </>
           ) : (
             <>
-              <Button 
-                variant="ghost" 
-                onClick={() => navigate('/signin')}
+              <Button
+                asChild
+                variant="ghost"
+                className="text-[#021227] hover:bg-[#DCE9E6]/60 hover:text-[#0D7377]"
                 data-testid="btn-signin-nav"
               >
-                Sign In
+                <Link to="/signin">Sign In</Link>
               </Button>
-              <Button 
-                onClick={() => navigate('/signup')}
+              <Button
+                asChild
+                className="bg-[#0D7377] text-white shadow-soft hover:bg-[#0A5C60]"
                 data-testid="btn-signup-nav"
-                className="signup-btn"
               >
-                Sign Up
+                <Link to="/signup">
+                  <span>Start Your Journey</span>
+                  <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                </Link>
               </Button>
-              <Button 
-                variant="ghost" 
-                onClick={() => navigate('/admin-login')}
+              <Button
+                asChild
+                variant="ghost"
+                size="icon"
+                className="text-[#667477] hover:bg-[#DCE9E6]/50 hover:text-[#0D7377]"
                 data-testid="btn-admin-nav"
-                className="admin-access-btn"
+                aria-label="Administrator Portal"
                 title="Admin Access"
               >
-                <Shield size={18} />
+                <Link to="/admin-login">
+                  <Shield className="h-4 w-4" aria-hidden="true" />
+                </Link>
               </Button>
             </>
           )}
         </div>
 
-        <div className="nav-toggle" onClick={() => setIsOpen(!isOpen)} data-testid="nav-toggle">
-          {isOpen ? <X size={24} /> : <Menu size={24} />}
-        </div>
+        {/* Mobile Menu Toggle */}
+        <button
+          type="button"
+          className="inline-flex h-11 w-11 items-center justify-center rounded-lg border border-[#E1E5E2] bg-white text-[#021227] lg:hidden"
+          onClick={() => setIsOpen((prev) => !prev)}
+          aria-expanded={isOpen}
+          aria-label={isOpen ? "Close navigation menu" : "Open navigation menu"}
+          data-testid="nav-toggle"
+        >
+          {isOpen ? <X className="h-5 w-5" aria-hidden="true" /> : <Menu className="h-5 w-5" aria-hidden="true" />}
+        </button>
       </div>
 
-      <style jsx>{`
-        .navbar {
-          background: white;
-          box-shadow: 0 2px 12px rgba(0, 0, 0, 0.06);
-          position: sticky;
-          top: 0;
-          z-index: 100;
-        }
+      {/* Mobile Navigation Drawer */}
+      {isOpen && (
+        <div className="border-t border-[#E1E5E2] bg-[#FAF8F3] px-4 py-4 shadow-elevated lg:hidden">
+          <nav aria-label="Mobile navigation" className="flex flex-col gap-1">
+            {mobileNavLinks.map((link) => {
+              const isActive = location.pathname === link.path;
+              return (
+                <Link
+                  key={link.path}
+                  to={link.path}
+                  onClick={() => setIsOpen(false)}
+                  className={cn(
+                    "flex min-h-[44px] items-center rounded-lg px-3.5 py-2.5 text-sm font-medium transition-colors",
+                    isActive
+                      ? "bg-[#DCE9E6] font-semibold text-[#0D7377]"
+                      : "text-[#021227]/85 hover:bg-[#DCE9E6]/50"
+                  )}
+                >
+                  {link.name}
+                </Link>
+              );
+            })}
+          </nav>
 
-        .navbar-container {
-          max-width: 1400px;
-          margin: 0 auto;
-          padding: 1rem clamp(1rem, 3vw, 2rem);
-          display: flex;
-          justify-content: space-between;
-          align-items: center;
-        }
-
-        .navbar-logo {
-          display: flex;
-          align-items: center;
-          gap: 0.75rem;
-          text-decoration: none;
-          color: #1a1a2e;
-          font-weight: 700;
-          font-size: 1.5rem;
-        }
-
-        .logo-img {
-          height: clamp(32px, 5vw, 40px);
-          width: auto;
-        }
-
-        .nav-auth {
-          display: flex;
-          align-items: center;
-          gap: 0.75rem;
-        }
-
-        .demo-indicator-pill {
-          display: inline-flex;
-          align-items: center;
-          gap: 0.375rem;
-          background: linear-gradient(135deg, #fef3c7 0%, #fde68a 100%);
-          color: #92400e;
-          font-size: 0.78rem;
-          font-weight: 700;
-          padding: 0.35rem 0.75rem;
-          border-radius: 9999px;
-          border: 1px solid #f59e0b40;
-          box-shadow: 0 1px 3px rgba(245, 158, 11, 0.15);
-          letter-spacing: 0.02em;
-        }
-
-        .save-progress-nav-btn {
-          font-size: 0.8rem;
-          padding: 0.35rem 0.85rem;
-          height: auto;
-          border: 1px solid #667eea;
-          color: #4f46e5;
-          font-weight: 600;
-          border-radius: 8px;
-          background: #eef2ff;
-          transition: all 0.2s ease;
-        }
-
-        .save-progress-nav-btn:hover {
-          background: #e0e7ff;
-          color: #3730a3;
-        }
-
-        .user-btn {
-          display: flex;
-          align-items: center;
-          gap: 0.5rem;
-        }
-
-        .signup-btn {
-          background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-          color: white;
-        }
-
-        .admin-access-btn {
-          color: #ef4444;
-          transition: all 0.3s ease;
-        }
-
-        .admin-access-btn:hover {
-          background: rgba(239, 68, 68, 0.1);
-          color: #dc2626;
-        }
-
-        .nav-menu {
-          display: flex;
-          gap: 2rem;
-          align-items: center;
-        }
-
-        .nav-link {
-          text-decoration: none;
-          color: #4a5568;
-          font-weight: 500;
-          padding: 0.5rem 1rem;
-          border-radius: 8px;
-          transition: all 0.3s ease;
-          position: relative;
-        }
-
-        .nav-link:hover {
-          color: #667eea;
-          background: rgba(102, 126, 234, 0.05);
-        }
-
-        .nav-link.active {
-          color: #667eea;
-          font-weight: 600;
-        }
-
-        .nav-link.active::after {
-          content: '';
-          position: absolute;
-          bottom: -4px;
-          left: 50%;
-          transform: translateX(-50%);
-          width: 80%;
-          height: 3px;
-          background: #667eea;
-          border-radius: 2px;
-        }
-
-        .nav-toggle {
-          display: none;
-          cursor: pointer;
-          color: #1a1a2e;
-        }
-
-        @media (max-width: 968px) {
-          .nav-menu {
-            position: fixed;
-            left: -100%;
-            top: 70px;
-            flex-direction: column;
-            background: white;
-            width: 100%;
-            text-align: center;
-            transition: left 0.3s ease;
-            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
-            padding: 2rem 0;
-            gap: 0;
-          }
-
-          .nav-menu.active {
-            left: 0;
-          }
-
-          .nav-link {
-            width: 100%;
-            padding: 1rem;
-          }
-
-          .nav-auth {
-            display: none;
-          }
-
-          .nav-toggle {
-            display: block;
-          }
-        }
-      `}</style>
-    </nav>
+          <div className="mt-4 flex flex-col gap-2 border-t border-[#E1E5E2] pt-4">
+            {user ? (
+              <>
+                <Button asChild className="w-full justify-start bg-[#0D7377] text-white hover:bg-[#0A5C60]">
+                  <Link to="/dashboard" onClick={() => setIsOpen(false)}>
+                    <User className="h-4 w-4" aria-hidden="true" />
+                    <span>Open Workspace ({user.name})</span>
+                  </Link>
+                </Button>
+                {user.is_guest && (
+                  <Button asChild variant="outline" className="w-full justify-start border-[#B7D3CE] bg-[#DCE9E6] text-[#0D7377]">
+                    <Link to="/signup" onClick={() => setIsOpen(false)}>
+                      <Sparkles className="h-4 w-4" aria-hidden="true" />
+                      <span>Save Guest Progress (Sign Up)</span>
+                    </Link>
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={handleLogout}
+                  className="w-full justify-start border-[#F0C1BF] text-[#A22C28] hover:bg-[#FCECEB]"
+                >
+                  <LogOut className="h-4 w-4" aria-hidden="true" />
+                  <span>Log Out</span>
+                </Button>
+              </>
+            ) : (
+              <>
+                <Button asChild variant="outline" className="w-full border-[#021227] bg-white text-[#021227] hover:bg-[#DCE9E6]/50">
+                  <Link to="/signin" onClick={() => setIsOpen(false)}>
+                    Sign In / Guest Demo
+                  </Link>
+                </Button>
+                <Button asChild className="w-full bg-[#0D7377] text-white hover:bg-[#0A5C60]">
+                  <Link to="/signup" onClick={() => setIsOpen(false)}>
+                    Start Your Journey
+                  </Link>
+                </Button>
+                <Button asChild variant="ghost" className="w-full text-[#667477]">
+                  <Link to="/admin-login" onClick={() => setIsOpen(false)}>
+                    <Shield className="h-4 w-4" aria-hidden="true" />
+                    <span>Administrator Portal</span>
+                  </Link>
+                </Button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+    </header>
   );
 };
 

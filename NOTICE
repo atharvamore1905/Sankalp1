@@ -1,0 +1,12 @@
+Sankalp — AI Career Guidance Ecosystem
+Copyright 2026 Atharva More
+
+This product includes software developed by Atharva More, licensed under the
+Apache License, Version 2.0 (see the LICENSE file).
+
+Third-Party Notices:
+All third-party open-source packages (including Python/PyPI packages listed in
+requirements.txt and JavaScript/npm packages listed in frontend/package.json),
+UI component primitives (Radix UI / shadcn/ui patterns), fonts, and external
+catalog references remain the property of their respective copyright holders
+and are governed by their respective licenses.

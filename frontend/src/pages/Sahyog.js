@@ -1,41 +1,67 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import axios from "axios";
-import { Users, Plus, MessageCircle, BookOpen, FileText, UserPlus, Sparkles } from "lucide-react";
+import {
+  Users,
+  Plus,
+  MessageCircle,
+  BookOpen,
+  FileText,
+  UserPlus,
+} from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 import { toast } from "sonner";
+import { API } from "../lib/api";
+import { formatApiError } from "../lib/errors";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
-import { Card, CardContent } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-
-const BACKEND_URL = process.env.REACT_APP_BACKEND_URL || '';
-const API = `${BACKEND_URL}/api`;
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
+  PageHeader,
+  StatusBadge,
+  GuestBanner,
+  LoadingState,
+  EmptyState,
+} from "@/components/ds";
+import { cn } from "@/lib/utils";
 
 const Sahyog = () => {
   const { user } = useAuth();
   const [activeTab, setActiveTab] = useState("community");
+  const [postFilter, setPostFilter] = useState("all");
   const [posts, setPosts] = useState([]);
   const [resources, setResources] = useState([]);
   const [loading, setLoading] = useState(false);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [mentorDialogOpen, setMentorDialogOpen] = useState(false);
-  
+
   const [newPost, setNewPost] = useState({
     title: "",
     content: "",
     type: "question",
-    author: user?.name || "Student"
+    author: user?.name || "Student",
   });
 
   const [mentorRequest, setMentorRequest] = useState({
     name: user?.name || "",
-    email: user?.is_guest ? "guest@sankalp.ai" : (user?.email || ""),
+    email: user?.is_guest ? "guest@sankalp.ai" : user?.email || "",
     domain: "Data Science & AI",
-    message: ""
+    message: "",
   });
 
   useEffect(() => {
@@ -44,11 +70,11 @@ const Sahyog = () => {
 
   useEffect(() => {
     if (user?.name) {
-      setNewPost(prev => ({ ...prev, author: user.name }));
-      setMentorRequest(prev => ({ 
-        ...prev, 
+      setNewPost((prev) => ({ ...prev, author: user.name }));
+      setMentorRequest((prev) => ({
+        ...prev,
         name: user.name,
-        email: user.is_guest ? "guest@sankalp.ai" : (user.email || prev.email)
+        email: user.is_guest ? "guest@sankalp.ai" : user.email || prev.email,
       }));
     }
   }, [user]);
@@ -64,17 +90,29 @@ const Sahyog = () => {
         setResources(res.data.resources || []);
       }
     } catch (error) {
-      console.error("Error fetching data:", error);
+      toast.error(formatApiError(error, "Unable to load community data."));
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
-  const handleCreatePost = async () => {
-    if (!newPost.title || !newPost.content || !newPost.author) return;
-    
+  const handleCreatePost = async (e) => {
+    e?.preventDefault();
+    if (!newPost.title.trim() || !newPost.content.trim() || !newPost.author.trim()) {
+      toast.error("Please fill in your name, title, and post content.");
+      return;
+    }
+
     try {
-      const res = await axios.post(`${API}/sahyog/posts`, newPost, { withCredentials: true });
-      setNewPost({ title: "", content: "", type: "question", author: user?.name || "Student" });
+      const res = await axios.post(`${API}/sahyog/posts`, newPost, {
+        withCredentials: true,
+      });
+      setNewPost({
+        title: "",
+        content: "",
+        type: "question",
+        author: user?.name || "Student",
+      });
       setDialogOpen(false);
       if (res.data?.is_demo) {
         toast.info("Demo Mode: Community post simulated successfully in sandbox!");
@@ -83,21 +121,26 @@ const Sahyog = () => {
         fetchData();
       }
     } catch (error) {
-      console.error("Error creating post:", error);
-      toast.error("Failed to create post.");
+      toast.error(formatApiError(error, "Failed to create post."));
     }
   };
 
-  const handleMentorRequest = async () => {
-    if (!mentorRequest.name || !mentorRequest.email || !mentorRequest.domain) return;
-    
+  const handleMentorRequest = async (e) => {
+    e?.preventDefault();
+    if (!mentorRequest.name.trim() || !mentorRequest.email.trim() || !mentorRequest.domain.trim()) {
+      toast.error("Please complete name, email, and domain of interest.");
+      return;
+    }
+
     try {
-      const res = await axios.post(`${API}/sahyog/mentor-request`, mentorRequest, { withCredentials: true });
-      setMentorRequest({ 
-        name: user?.name || "", 
-        email: user?.is_guest ? "guest@sankalp.ai" : (user?.email || ""), 
-        domain: "Data Science & AI", 
-        message: "" 
+      const res = await axios.post(`${API}/sahyog/mentor-request`, mentorRequest, {
+        withCredentials: true,
+      });
+      setMentorRequest({
+        name: user?.name || "",
+        email: user?.is_guest ? "guest@sankalp.ai" : user?.email || "",
+        domain: "Data Science & AI",
+        message: "",
       });
       setMentorDialogOpen(false);
       if (res.data?.is_demo) {
@@ -106,425 +149,347 @@ const Sahyog = () => {
         toast.success("Mentor request submitted successfully!");
       }
     } catch (error) {
-      console.error("Error submitting mentor request:", error);
-      toast.error("Failed to submit mentor request.");
+      toast.error(formatApiError(error, "Failed to submit mentor request."));
     }
   };
 
   const getPostIcon = (type) => {
     switch (type) {
-      case "question": return <MessageCircle size={20} />;
-      case "guide": return <BookOpen size={20} />;
-      case "resource": return <FileText size={20} />;
-      default: return <MessageCircle size={20} />;
+      case "guide":
+        return BookOpen;
+      case "resource":
+        return FileText;
+      default:
+        return MessageCircle;
     }
   };
 
+  const filteredPosts = useMemo(() => {
+    if (postFilter === "all") return posts;
+    return posts.filter((p) => p.type === postFilter);
+  }, [posts, postFilter]);
+
   return (
-    <div className="sahyog-page" data-testid="sahyog-page">
-      <div className="page-header">
-        <div className="container">
-          <Users size={48} />
-          <h1 className="page-title" data-testid="page-title">SAHYOG</h1>
-          <p className="page-subtitle">Community Support, Mentorship & Collaboration</p>
-        </div>
-      </div>
+    <div className="space-y-6" data-testid="sahyog-page">
+      <PageHeader
+        eyebrow="Sahyog • Collaboration & Mentorship"
+        title="SAHYOG"
+        subtitle="Share peer questions, publish learning guides, browse curated resources, and request domain mentorship."
+        icon={Users}
+        actions={
+          <>
+            <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
+              <DialogTrigger asChild>
+                <Button
+                  className="bg-[#0D7377] font-semibold text-white hover:bg-[#0A5C60]"
+                  data-testid="btn-new-post"
+                >
+                  <Plus className="h-4 w-4" aria-hidden="true" />
+                  <span>Create Post</span>
+                </Button>
+              </DialogTrigger>
+              <DialogContent>
+                <DialogHeader>
+                  <DialogTitle className="font-display text-xl text-[#021227]">
+                    Create Community Post
+                  </DialogTitle>
+                </DialogHeader>
+                <form onSubmit={handleCreatePost} className="space-y-4 pt-2">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="author">Your Name</Label>
+                    <Input
+                      id="author"
+                      value={newPost.author}
+                      onChange={(e) => setNewPost({ ...newPost, author: e.target.value })}
+                      required
+                      data-testid="input-author"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="post-type">Post Type</Label>
+                    <Select
+                      value={newPost.type}
+                      onValueChange={(value) => setNewPost({ ...newPost, type: value })}
+                    >
+                      <SelectTrigger id="post-type" data-testid="select-post-type">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="question">Question</SelectItem>
+                        <SelectItem value="guide">Guide</SelectItem>
+                        <SelectItem value="resource">Resource</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="title">Title</Label>
+                    <Input
+                      id="title"
+                      value={newPost.title}
+                      onChange={(e) => setNewPost({ ...newPost, title: e.target.value })}
+                      required
+                      data-testid="input-post-title"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="content">Content</Label>
+                    <Textarea
+                      id="content"
+                      value={newPost.content}
+                      onChange={(e) => setNewPost({ ...newPost, content: e.target.value })}
+                      rows={5}
+                      required
+                      data-testid="input-post-content"
+                    />
+                  </div>
+                  <div className="flex justify-end gap-2 pt-2">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      onClick={() => setDialogOpen(false)}
+                    >
+                      Cancel
+                    </Button>
+                    <Button
+                      type="submit"
+                      className="bg-[#0D7377] text-white hover:bg-[#0A5C60]"
+                      data-testid="btn-submit-post"
+                    >
+                      Submit Post
+                    </Button>
+                  </div>
+                </form>
+              </DialogContent>
+            </Dialog>
 
-      <div className="container">
-        {user?.is_guest && (
-          <div className="sahyog-demo-banner" data-testid="sahyog-demo-banner">
-            <div className="sahyog-demo-icon">
-              <Sparkles size={20} color="#047857" />
-            </div>
-            <div className="sahyog-demo-text">
-              <strong>Guest Mode:</strong> You are browsing Sahyog as a Guest User. You can create discussion posts and request mentors; these actions are safely simulated so production community boards remain clean.
-            </div>
-          </div>
-        )}
+            <Dialog open={mentorDialogOpen} onOpenChange={setMentorDialogOpen}>
+              <DialogTrigger asChild>
+                <Button
+                  variant="outline"
+                  className="border-[#021227] bg-white text-[#021227] hover:border-[#0D7377] hover:bg-[#DCE9E6]/50 hover:text-[#0D7377]"
+                  data-testid="btn-request-mentor"
+                >
+                  <UserPlus className="h-4 w-4" aria-hidden="true" />
+                  <span>Request Mentor</span>
+                </Button>
+              </DialogTrigger>
+              <DialogContent>
+                <DialogHeader>
+                  <DialogTitle className="font-display text-xl text-[#021227]">
+                    Request a Mentor
+                  </DialogTitle>
+                </DialogHeader>
+                <form onSubmit={handleMentorRequest} className="space-y-4 pt-2">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="mentor-name">Your Name</Label>
+                    <Input
+                      id="mentor-name"
+                      value={mentorRequest.name}
+                      onChange={(e) =>
+                        setMentorRequest({ ...mentorRequest, name: e.target.value })
+                      }
+                      required
+                      data-testid="input-mentor-name"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="mentor-email">Email</Label>
+                    <Input
+                      id="mentor-email"
+                      type="email"
+                      value={mentorRequest.email}
+                      onChange={(e) =>
+                        setMentorRequest({ ...mentorRequest, email: e.target.value })
+                      }
+                      required
+                      data-testid="input-mentor-email"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="mentor-domain">Domain of Interest</Label>
+                    <Input
+                      id="mentor-domain"
+                      value={mentorRequest.domain}
+                      onChange={(e) =>
+                        setMentorRequest({ ...mentorRequest, domain: e.target.value })
+                      }
+                      required
+                      data-testid="input-mentor-domain"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="mentor-message">Message</Label>
+                    <Textarea
+                      id="mentor-message"
+                      value={mentorRequest.message}
+                      onChange={(e) =>
+                        setMentorRequest({ ...mentorRequest, message: e.target.value })
+                      }
+                      rows={4}
+                      data-testid="input-mentor-message"
+                    />
+                  </div>
+                  <div className="flex justify-end gap-2 pt-2">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      onClick={() => setMentorDialogOpen(false)}
+                    >
+                      Cancel
+                    </Button>
+                    <Button
+                      type="submit"
+                      className="bg-[#0D7377] text-white hover:bg-[#0A5C60]"
+                      data-testid="btn-submit-mentor"
+                    >
+                      Submit Request
+                    </Button>
+                  </div>
+                </form>
+              </DialogContent>
+            </Dialog>
+          </>
+        }
+      />
 
-        <div className="actions-bar">
-          <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
-            <DialogTrigger asChild>
-              <Button data-testid="btn-new-post">
-                <Plus size={20} />
-                Create Post
-              </Button>
-            </DialogTrigger>
-            <DialogContent>
-              <DialogHeader>
-                <DialogTitle>Create New Post</DialogTitle>
-              </DialogHeader>
-              <div className="dialog-form">
-                <div className="form-group">
-                  <Label htmlFor="author">Your Name</Label>
-                  <Input
-                    id="author"
-                    value={newPost.author}
-                    onChange={(e) => setNewPost({...newPost, author: e.target.value})}
-                    data-testid="input-author"
-                  />
-                </div>
-                <div className="form-group">
-                  <Label htmlFor="post-type">Type</Label>
-                  <Select
-                    value={newPost.type}
-                    onValueChange={(value) => setNewPost({...newPost, type: value})}
-                  >
-                    <SelectTrigger data-testid="select-post-type">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="question">Question</SelectItem>
-                      <SelectItem value="guide">Guide</SelectItem>
-                      <SelectItem value="resource">Resource</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-                <div className="form-group">
-                  <Label htmlFor="title">Title</Label>
-                  <Input
-                    id="title"
-                    value={newPost.title}
-                    onChange={(e) => setNewPost({...newPost, title: e.target.value})}
-                    data-testid="input-post-title"
-                  />
-                </div>
-                <div className="form-group">
-                  <Label htmlFor="content">Content</Label>
-                  <Textarea
-                    id="content"
-                    value={newPost.content}
-                    onChange={(e) => setNewPost({...newPost, content: e.target.value})}
-                    rows={5}
-                    data-testid="input-post-content"
-                  />
-                </div>
-                <Button onClick={handleCreatePost} data-testid="btn-submit-post">Submit Post</Button>
-              </div>
-            </DialogContent>
-          </Dialog>
+      {user?.is_guest && (
+        <GuestBanner
+          testId="sahyog-demo-banner"
+          title="Guest Mode Community Sandbox"
+          description="Create discussion posts and submit mentor requests; guest actions are safely simulated so production community boards stay clean."
+        />
+      )}
 
-          <Dialog open={mentorDialogOpen} onOpenChange={setMentorDialogOpen}>
-            <DialogTrigger asChild>
-              <Button variant="secondary" data-testid="btn-request-mentor">
-                <UserPlus size={20} />
-                Request Mentor
-              </Button>
-            </DialogTrigger>
-            <DialogContent>
-              <DialogHeader>
-                <DialogTitle>Request a Mentor</DialogTitle>
-              </DialogHeader>
-              <div className="dialog-form">
-                <div className="form-group">
-                  <Label htmlFor="mentor-name">Your Name</Label>
-                  <Input
-                    id="mentor-name"
-                    value={mentorRequest.name}
-                    onChange={(e) => setMentorRequest({...mentorRequest, name: e.target.value})}
-                    data-testid="input-mentor-name"
-                  />
-                </div>
-                <div className="form-group">
-                  <Label htmlFor="mentor-email">Email</Label>
-                  <Input
-                    id="mentor-email"
-                    type="email"
-                    value={mentorRequest.email}
-                    onChange={(e) => setMentorRequest({...mentorRequest, email: e.target.value})}
-                    data-testid="input-mentor-email"
-                  />
-                </div>
-                <div className="form-group">
-                  <Label htmlFor="mentor-domain">Domain of Interest</Label>
-                  <Input
-                    id="mentor-domain"
-                    value={mentorRequest.domain}
-                    onChange={(e) => setMentorRequest({...mentorRequest, domain: e.target.value})}
-                    data-testid="input-mentor-domain"
-                  />
-                </div>
-                <div className="form-group">
-                  <Label htmlFor="mentor-message">Message</Label>
-                  <Textarea
-                    id="mentor-message"
-                    value={mentorRequest.message}
-                    onChange={(e) => setMentorRequest({...mentorRequest, message: e.target.value})}
-                    rows={4}
-                    data-testid="input-mentor-message"
-                  />
-                </div>
-                <Button onClick={handleMentorRequest} data-testid="btn-submit-mentor">Submit Request</Button>
-              </div>
-            </DialogContent>
-          </Dialog>
-        </div>
-
-        <Tabs value={activeTab} onValueChange={setActiveTab} className="tabs-container">
-          <TabsList className="tabs-list" data-testid="sahyog-tabs">
-            <TabsTrigger value="community" data-testid="tab-community">
-              <MessageCircle size={18} />
+      <Tabs value={activeTab} onValueChange={setActiveTab} className="w-full">
+        <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+          <TabsList
+            className="grid h-auto w-full grid-cols-2 gap-1.5 rounded-xl border border-[#E1E5E2] bg-white p-1.5 sm:inline-flex sm:w-auto"
+            data-testid="sahyog-tabs"
+          >
+            <TabsTrigger
+              value="community"
+              data-testid="tab-community"
+              className="gap-2 rounded-lg px-4 py-2 text-xs font-semibold data-[state=active]:bg-[#0D7377] data-[state=active]:text-white sm:text-sm"
+            >
+              <MessageCircle className="h-4 w-4" aria-hidden="true" />
               <span>Community Posts</span>
             </TabsTrigger>
-            <TabsTrigger value="resources" data-testid="tab-resources">
-              <BookOpen size={18} />
+            <TabsTrigger
+              value="resources"
+              data-testid="tab-resources"
+              className="gap-2 rounded-lg px-4 py-2 text-xs font-semibold data-[state=active]:bg-[#0D7377] data-[state=active]:text-white sm:text-sm"
+            >
+              <BookOpen className="h-4 w-4" aria-hidden="true" />
               <span>Resources</span>
             </TabsTrigger>
           </TabsList>
 
-          <TabsContent value="community" data-testid="community-content">
-            {loading ? (
-              <div className="loading">Loading posts...</div>
-            ) : posts.length === 0 ? (
-              <Card>
-                <CardContent className="empty-state">
-                  <MessageCircle size={48} />
-                  <p>No posts yet. Be the first to create one!</p>
-                </CardContent>
-              </Card>
-            ) : (
-              <div className="posts-list">
-                {posts.map((post, idx) => (
-                  <Card key={idx} className="post-card" data-testid={`post-card-${idx}`}>
-                    <CardContent className="post-content">
-                      <div className="post-header">
-                        <div className="post-type">
-                          {getPostIcon(post.type)}
-                          <span>{post.type}</span>
-                        </div>
-                        <span className="post-author">by {post.author}</span>
-                      </div>
-                      <h3 className="post-title">{post.title}</h3>
-                      <p className="post-text">{post.content}</p>
-                      <div className="post-footer">
-                        <span className="post-date">
-                          {new Date(post.created_at).toLocaleDateString()}
-                        </span>
-                      </div>
-                    </CardContent>
-                  </Card>
-                ))}
-              </div>
-            )}
-          </TabsContent>
-
-          <TabsContent value="resources" data-testid="resources-content">
-            <div className="resources-grid">
-              {resources.map((resource, idx) => (
-                <Card key={idx} className="resource-card" data-testid={`resource-card-${idx}`}>
-                  <CardContent className="resource-content">
-                    <div className="resource-icon">
-                      {resource.type === "guide" ? <BookOpen size={32} /> : <FileText size={32} />}
-                    </div>
-                    <h3>{resource.title}</h3>
-                    <span className="badge badge-primary">{resource.type}</span>
-                  </CardContent>
-                </Card>
+          {activeTab === "community" && (
+            <div className="flex flex-wrap gap-1.5" role="group" aria-label="Filter post type">
+              {["all", "question", "guide", "resource"].map((f) => (
+                <button
+                  key={f}
+                  type="button"
+                  onClick={() => setPostFilter(f)}
+                  className={cn(
+                    "rounded-full border px-3.5 py-1.5 text-xs font-semibold capitalize transition-colors",
+                    postFilter === f
+                      ? "border-[#0D7377] bg-[#0D7377] text-white"
+                      : "border-[#E1E5E2] bg-white text-[#021227] hover:border-[#B7D3CE] hover:bg-[#DCE9E6]/60 hover:text-[#0D7377]"
+                  )}
+                >
+                  {f}
+                </button>
               ))}
             </div>
-          </TabsContent>
-        </Tabs>
-      </div>
+          )}
+        </div>
 
-      <style jsx>{`
-        .sahyog-page {
-          min-height: 100vh;
-          padding-bottom: 3rem;
-          background: #f8fafc;
-        }
+        <TabsContent value="community" data-testid="community-content" className="mt-5">
+          {loading ? (
+            <LoadingState cards={3} columns={1} label="Loading community posts" />
+          ) : filteredPosts.length === 0 ? (
+            <EmptyState
+              icon={MessageCircle}
+              title="No community posts yet"
+              description="Start a conversation by asking a question or sharing a career guide."
+            />
+          ) : (
+            <div className="space-y-4">
+              {filteredPosts.map((post, idx) => {
+                const Icon = getPostIcon(post.type);
+                const badgeVariant =
+                  post.type === "guide"
+                    ? "teal"
+                    : post.type === "resource"
+                    ? "navy"
+                    : "neutral";
+                return (
+                  <article
+                    key={post.id || idx}
+                    data-testid={`post-card-${idx}`}
+                    className="surface-card p-6 space-y-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <StatusBadge variant={badgeVariant} icon={Icon}>
+                        <span className="capitalize">{post.type}</span>
+                      </StatusBadge>
+                      <span className="text-xs text-[#667477]">
+                        by <strong className="text-[#021227]">{post.author}</strong> •{" "}
+                        {new Date(post.created_at).toLocaleDateString()}
+                      </span>
+                    </div>
+                    <h2 className="font-display text-xl font-bold text-[#021227]">
+                      {post.title}
+                    </h2>
+                    <p className="text-sm leading-relaxed text-[#667477]">{post.content}</p>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </TabsContent>
 
-        .page-header {
-          background: linear-gradient(135deg, #43e97b 0%, #38f9d7 100%);
-          color: white;
-          padding: 3rem 2rem;
-          text-align: center;
-        }
-
-        .page-title {
-          font-size: 2.5rem;
-          font-weight: 700;
-          margin: 1rem 0 0.5rem;
-        }
-
-        .page-subtitle {
-          font-size: 1.125rem;
-          opacity: 0.9;
-        }
-
-        .container {
-          max-width: 1200px;
-          margin: 0 auto;
-          padding: 2rem;
-        }
-
-        .sahyog-demo-banner {
-          background: #ecfdf5;
-          border: 1px solid #a7f3d0;
-          border-radius: 12px;
-          padding: 1.25rem 1.5rem;
-          margin-bottom: 2rem;
-          display: flex;
-          align-items: center;
-          gap: 1rem;
-        }
-
-        .sahyog-demo-icon {
-          width: 40px;
-          height: 40px;
-          border-radius: 10px;
-          background: #d1fae5;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          flex-shrink: 0;
-        }
-
-        .sahyog-demo-text {
-          flex: 1;
-          color: #065f46;
-          font-size: 0.92rem;
-          line-height: 1.5;
-        }
-
-        .actions-bar {
-          display: flex;
-          gap: 1rem;
-          margin-bottom: 2rem;
-        }
-
-        .dialog-form {
-          display: flex;
-          flex-direction: column;
-          gap: 1rem;
-          padding: 1rem 0;
-        }
-
-        .form-group {
-          display: flex;
-          flex-direction: column;
-          gap: 0.5rem;
-        }
-
-        .empty-state {
-          text-align: center;
-          padding: 3rem;
-          color: #6b7280;
-        }
-
-        .posts-list {
-          display: flex;
-          flex-direction: column;
-          gap: 1.5rem;
-        }
-
-        .post-card {
-          border-left: 4px solid #43e97b;
-        }
-
-        .post-content {
-          padding: 1.5rem;
-        }
-
-        .post-header {
-          display: flex;
-          justify-content: space-between;
-          align-items: center;
-          margin-bottom: 1rem;
-        }
-
-        .post-type {
-          display: flex;
-          align-items: center;
-          gap: 0.5rem;
-          color: #667eea;
-          font-weight: 600;
-          text-transform: capitalize;
-        }
-
-        .post-author {
-          color: #6b7280;
-          font-size: 0.875rem;
-        }
-
-        .post-title {
-          font-size: 1.25rem;
-          font-weight: 600;
-          margin-bottom: 0.75rem;
-          color: #1a1a2e;
-        }
-
-        .post-text {
-          color: #4a5568;
-          line-height: 1.7;
-          margin-bottom: 1rem;
-        }
-
-        .post-footer {
-          padding-top: 1rem;
-          border-top: 1px solid #e8ecf1;
-        }
-
-        .post-date {
-          color: #6b7280;
-          font-size: 0.875rem;
-        }
-
-        .resources-grid {
-          display: grid;
-          grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
-          gap: 1.5rem;
-        }
-
-        .resource-card {
-          cursor: pointer;
-          transition: transform 0.2s;
-        }
-
-        .resource-card:hover {
-          transform: translateY(-4px);
-        }
-
-        .resource-content {
-          text-align: center;
-          padding: 2rem;
-        }
-
-        .resource-icon {
-          color: #43e97b;
-          margin-bottom: 1rem;
-        }
-
-        .resource-content h3 {
-          font-size: 1.125rem;
-          margin-bottom: 1rem;
-          color: #1a1a2e;
-        }
-
-        .badge {
-          padding: 0.25rem 0.75rem;
-          border-radius: 50px;
-          font-size: 0.75rem;
-          font-weight: 600;
-          text-transform: uppercase;
-        }
-
-        .badge-primary {
-          background: #667eea20;
-          color: #667eea;
-        }
-
-        .loading {
-          text-align: center;
-          padding: 3rem;
-          color: #6b7280;
-        }
-
-        @media (max-width: 768px) {
-          .actions-bar {
-            flex-direction: column;
-          }
-        }
-      `}</style>
+        <TabsContent value="resources" data-testid="resources-content" className="mt-5">
+          {loading ? (
+            <LoadingState cards={4} columns={3} label="Loading resources" />
+          ) : resources.length === 0 ? (
+            <EmptyState
+              icon={BookOpen}
+              title="No curated resources available"
+              description="Check back soon for guides and community playbooks."
+            />
+          ) : (
+            <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
+              {resources.map((resource, idx) => (
+                <article
+                  key={idx}
+                  data-testid={`resource-card-${idx}`}
+                  className="surface-card flex flex-col justify-between p-6"
+                >
+                  <div>
+                    <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-[#DCE9E6] text-[#0D7377]">
+                      {resource.type === "guide" ? (
+                        <BookOpen className="h-5 w-5" aria-hidden="true" />
+                      ) : (
+                        <FileText className="h-5 w-5" aria-hidden="true" />
+                      )}
+                    </div>
+                    <h3 className="mt-4 font-display text-lg font-bold text-[#021227]">
+                      {resource.title}
+                    </h3>
+                  </div>
+                  <div className="mt-4 pt-3 border-t border-[#E1E5E2]">
+                    <StatusBadge variant="teal">
+                      <span className="uppercase">{resource.type}</span>
+                    </StatusBadge>
+                  </div>
+                </article>
+              ))}
+            </div>
+          )}
+        </TabsContent>
+      </Tabs>
     </div>
   );
 };

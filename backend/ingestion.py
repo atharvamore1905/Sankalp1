@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 from abc import ABC, abstractmethod
 from typing import Dict, Any, List, Optional, Tuple
 from datetime import datetime, timezone
@@ -209,9 +210,9 @@ class IngestionPipeline:
                 return run_log
 
             except Exception as e:
-                logger.error(f"Sync run failed: {e}", exc_info=True)
+                logger.error(f"Sync run failed: {type(e).__name__}", exc_info=True)
                 run_log.status = "failed"
-                run_log.error_message = str(e)
+                run_log.error_message = f"Sync execution failed ({type(e).__name__})"
                 run_log.completed_at = utc_now()
 
                 if db is not None:
@@ -232,11 +233,11 @@ class IngestionPipeline:
         if not title:
             return "skipped"
 
-        # Check existing by job_id or case-insensitive title
+        # Check existing by job_id or case-insensitive exact title (regex-escaped)
         existing = await db.jobs.find_one({
             "$or": [
                 {"job_id": item.get("job_id")},
-                {"job_title": {"$regex": f"^{title}$", "$options": "i"}}
+                {"job_title": {"$regex": f"^{re.escape(title)}$", "$options": "i"}}
             ]
         })
 
@@ -282,7 +283,7 @@ class IngestionPipeline:
         existing = await db.skills.find_one({
             "$or": [
                 {"skill_id": item.get("skill_id")},
-                {"skill_name": {"$regex": f"^{name}$", "$options": "i"}}
+                {"skill_name": {"$regex": f"^{re.escape(name)}$", "$options": "i"}}
             ]
         })
 
@@ -323,7 +324,7 @@ class IngestionPipeline:
         existing = await db.courses.find_one({
             "$or": [
                 {"course_id": item.get("course_id")},
-                {"course_name": {"$regex": f"^{name}$", "$options": "i"}}
+                {"course_name": {"$regex": f"^{re.escape(name)}$", "$options": "i"}}
             ]
         })
 
@@ -363,7 +364,7 @@ class IngestionPipeline:
         existing = await db.colleges.find_one({
             "$or": [
                 {"college_id": item.get("college_id")},
-                {"college_name": {"$regex": f"^{name}$", "$options": "i"}}
+                {"college_name": {"$regex": f"^{re.escape(name)}$", "$options": "i"}}
             ]
         })
 

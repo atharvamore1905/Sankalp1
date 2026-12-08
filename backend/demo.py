@@ -1,13 +1,26 @@
 import uuid
+import copy
 import logging
 from datetime import datetime, timezone, timedelta
 from typing import Dict, Any, List, Optional
-from pydantic import BaseModel, Field
 
 logger = logging.getLogger("sankalp.demo")
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+def _parse_iso_dt(value: Any) -> Optional[datetime]:
+    if not value:
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, str):
+        try:
+            dt = datetime.fromisoformat(value)
+            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
+    return None
 
 # Sample candidate profile for demo mode
 SAMPLE_DEMO_PROFILE = {
@@ -105,6 +118,8 @@ SAMPLE_DEMO_GOALS = [
 
 # In-memory isolation fallback for demo sessions (also synced with MongoDB demo_sessions collection)
 _demo_sessions_memory: Dict[str, Dict[str, Any]] = {}
+_expired_sessions_memory: set = set()
+
 
 class DemoSessionManager:
     @staticmethod
@@ -120,30 +135,43 @@ class DemoSessionManager:
             "phone_no": "+91 98765 43210",
             "role": "guest",
             "is_guest": True,
-            "profile": dict(SAMPLE_DEMO_PROFILE),
-            "progress_items": [dict(item) for item in SAMPLE_DEMO_GOALS],
+            "profile": copy.deepcopy(SAMPLE_DEMO_PROFILE),
+            "progress_items": copy.deepcopy(SAMPLE_DEMO_GOALS),
             "chat_count": 0,
             "max_chat_limit": 5,
             "created_at": now.isoformat(),
-            "expires_at": (now + timedelta(hours=24)).isoformat(),
+            "expires_at": (now + timedelta(hours=12)).isoformat(),
             "last_active_at": now.isoformat()
         }
+        _expired_sessions_memory.discard(sid)
         _demo_sessions_memory[sid] = session_data
         return session_data
 
     @staticmethod
+    def _is_expired(session_data: Dict[str, Any]) -> bool:
+        expires_at = _parse_iso_dt(session_data.get("expires_at"))
+        if expires_at is None:
+            return True
+        return utc_now() > expires_at
+
+    @staticmethod
     async def get_session(session_id: str, db: Any = None) -> Optional[Dict[str, Any]]:
-        """Retrieve guest session from memory or MongoDB Atlas demo_sessions."""
+        """
+        Retrieve active guest session from memory or MongoDB demo_sessions.
+        Strictly prevents expired persisted or in-memory sessions from being revived.
+        """
         if not session_id or not session_id.startswith("guest_"):
+            return None
+
+        if session_id in _expired_sessions_memory:
             return None
 
         # Check in-memory store
         session = _demo_sessions_memory.get(session_id)
         if session:
-            # Check expiration
-            expires_at = datetime.fromisoformat(session["expires_at"]) if isinstance(session["expires_at"], str) else session["expires_at"]
-            if utc_now() > expires_at:
+            if DemoSessionManager._is_expired(session):
                 _demo_sessions_memory.pop(session_id, None)
+                _expired_sessions_memory.add(session_id)
                 return None
             return session
 
@@ -152,12 +180,16 @@ class DemoSessionManager:
             try:
                 doc = await db.demo_sessions.find_one({"session_id": session_id}, {"_id": 0})
                 if doc:
+                    if DemoSessionManager._is_expired(doc):
+                        _expired_sessions_memory.add(session_id)
+                        return None
                     _demo_sessions_memory[session_id] = doc
                     return doc
             except Exception as e:
-                logger.warning(f"Error fetching demo session from DB: {e}")
+                logger.warning(f"Error fetching demo session from DB: {type(e).__name__}")
 
-        # If session valid format but missing (e.g., server restart), lazily recreate it
+        # Only lazily initialize if the session has never existed (e.g. cold serverless instance
+        # when DB is unavailable); never revive a session that was recorded as expired.
         recreated = DemoSessionManager.create_session(session_id=session_id)
         return recreated
 
@@ -178,13 +210,15 @@ class DemoSessionManager:
                     upsert=True
                 )
             except Exception as e:
-                logger.warning(f"Error persisting demo session to MongoDB: {e}")
+                logger.warning(f"Error persisting demo session to MongoDB: {type(e).__name__}")
 
     @staticmethod
-    async def get_progress(session_id: str, db: Any = None) -> Dict[str, Any]:
+    async def get_progress(session_id: str, db: Any = None) -> Optional[Dict[str, Any]]:
         """Fetch demo progress items and live computed metrics for guest."""
         session = await DemoSessionManager.get_session(session_id, db)
-        items = session.get("progress_items", []) if session else []
+        if not session:
+            return None
+        items = session.get("progress_items", [])
 
         total_items = len(items)
         completed = len([i for i in items if i.get("status") == "completed"])
@@ -195,12 +229,9 @@ class DemoSessionManager:
         upcoming = []
         for item in items:
             if item.get("due_date") and item.get("status") != "completed":
-                try:
-                    due = datetime.fromisoformat(item["due_date"]) if isinstance(item["due_date"], str) else item["due_date"]
-                    if due > now:
-                        upcoming.append(item)
-                except Exception:
-                    pass
+                due = _parse_iso_dt(item.get("due_date"))
+                if due and due > now:
+                    upcoming.append(item)
 
         upcoming.sort(key=lambda x: str(x.get("due_date", "")))
 
@@ -218,12 +249,14 @@ class DemoSessionManager:
         }
 
     @staticmethod
-    async def add_goal(session_id: str, goal_data: Dict[str, Any], db: Any = None) -> Dict[str, Any]:
+    async def add_goal(session_id: str, goal_data: Dict[str, Any], db: Any = None) -> Optional[Dict[str, Any]]:
         session = await DemoSessionManager.get_session(session_id, db)
         if not session:
-            session = DemoSessionManager.create_session(session_id)
+            return None
 
         item_id = f"demo-goal-{uuid.uuid4().hex[:8]}"
+        start_dt = goal_data.get("start_date")
+        due_dt = goal_data.get("due_date")
         new_item = {
             "id": item_id,
             "user_id": session_id,
@@ -231,8 +264,8 @@ class DemoSessionManager:
             "type": "custom_goal",
             "status": "not_started",
             "percent_complete": 0.0,
-            "start_date": goal_data.get("start_date"),
-            "due_date": goal_data.get("due_date"),
+            "start_date": start_dt.isoformat() if isinstance(start_dt, datetime) else start_dt,
+            "due_date": due_dt.isoformat() if isinstance(due_dt, datetime) else due_dt,
             "description": goal_data.get("description", ""),
             "metadata_json": {"custom": True, "is_demo": True},
             "created_at": utc_now().isoformat(),
@@ -281,33 +314,33 @@ class DemoSessionManager:
         return False
 
     @staticmethod
-    async def import_roadmap(session_id: str, roadmap: Dict[str, Any], db: Any = None) -> int:
+    async def import_roadmap(session_id: str, roadmap: Dict[str, Any], db: Any = None) -> Optional[int]:
         session = await DemoSessionManager.get_session(session_id, db)
         if not session:
-            session = DemoSessionManager.create_session(session_id)
+            return None
 
         count = 0
-        career = roadmap.get("career", "Target Career")
-        for level in roadmap.get("levels", []):
-            level_name = level.get("level", level.get("stage_name", "Milestone"))
-            for skill in level.get("skills", []):
+        career = str(roadmap.get("career", "Target Career"))[:120]
+        for level in roadmap.get("levels", [])[:10]:
+            level_name = str(level.get("level", level.get("stage_name", "Milestone")))[:100]
+            for skill in level.get("skills", [])[:25]:
                 session["progress_items"].append({
                     "id": f"demo-skill-{uuid.uuid4().hex[:8]}",
                     "user_id": session_id,
-                    "title": f"{level_name}: {skill}",
+                    "title": f"{level_name}: {str(skill)[:100]}",
                     "type": "skill",
                     "status": "not_started",
                     "percent_complete": 0.0,
-                    "description": f"Learn {skill} for {career}",
+                    "description": f"Learn {str(skill)[:100]} for {career}",
                     "metadata_json": {"level": level_name, "is_demo": True},
                     "created_at": utc_now().isoformat()
                 })
                 count += 1
-            for course in level.get("courses", []):
+            for course in level.get("courses", [])[:25]:
                 session["progress_items"].append({
                     "id": f"demo-course-{uuid.uuid4().hex[:8]}",
                     "user_id": session_id,
-                    "title": course,
+                    "title": str(course)[:150],
                     "type": "course",
                     "status": "not_started",
                     "percent_complete": 0.0,

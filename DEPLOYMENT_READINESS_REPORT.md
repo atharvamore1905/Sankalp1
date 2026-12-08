@@ -76,11 +76,11 @@ Port: 27017
 
 ### Backend Environment (`/app/backend/.env`)
 ```env
-✅ MONGO_URL="mongodb://localhost:27017"
-✅ DB_NAME="sankalp_db"
-✅ CORS_ORIGINS="*"
-✅ EMERGENT_LLM_KEY=sk-emergent-71900BaD8C540C0B4C
-✅ JWT_SECRET_KEY="sankalp-secret-key-change-in-production-2025"
+MONGO_URL="mongodb+srv://<username>:<password>@<cluster-host>/"
+DB_NAME="sankalp"
+CORS_ORIGINS="https://your-sankalp-domain.vercel.app"
+GEMINI_API_KEY="<redacted-configured-in-vercel>"
+JWT_SECRET_KEY="<redacted-strong-random-secret>"
 ```
 
 **Status:** All required variables present and properly formatted
@@ -379,9 +379,7 @@ The Sankalp application has successfully passed all critical deployment checks:
 **Tech Stack:** React + FastAPI + MongoDB  
 **Deployment Platform:** Emergent  
 
-**Admin Credentials:**
-- Email: Admin123@gmail.com
-- Password: Admin123
+**Admin Credentials:** Configured via environment variables (`ADMIN_EMAIL` / `ADMIN_PASSWORD_HASH`) in deployment secret storage.
 
 **Documentation Files:**
 - `/app/UNNATI_AND_AUTH_UPDATE.md`
