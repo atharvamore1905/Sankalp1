@@ -143,3 +143,160 @@ class AuditLogModel(BaseModel):
     actor: str  # admin email or system:pipeline
     changes: Dict[str, Any] = Field(default_factory=dict)
     timestamp: datetime = Field(default_factory=utc_now)
+
+
+# ----------------- Career Intelligence Engine (CIE) Models -----------------
+
+class IntelligenceSourceModel(BaseModel):
+    source_id: str
+    source_name: str
+    source_type: str  # job_market, skill_intelligence, learning_resource, emerging_tech
+    source_url: str
+    collection_method: str = "rest_json"  # rest_json, rss_xml, curated_seed
+    source_status: str = "pending"  # healthy, degraded, failing, unconfigured, disabled, pending
+    auth_required: bool = False
+    env_var_names: List[str] = Field(default_factory=list)
+    rate_limit_info: Optional[str] = None
+    license_notes: Optional[str] = None
+    refresh_frequency: str = "daily"  # 6h, 12h, daily, weekly
+    enabled: bool = True
+    last_successful_fetch: Optional[datetime] = None
+    last_attempted_fetch: Optional[datetime] = None
+    reliability_score: float = 0.85  # 0.0 - 1.0
+    consecutive_failures: int = 0
+    records_last_run: int = 0
+    error_message: Optional[str] = None
+    fields_available: List[str] = Field(default_factory=list)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+class CareerSkillModel(BaseModel):
+    skill_id: str  # normalized slug e.g. "python", "kubernetes"
+    skill_name: str
+    normalized_name: str
+    category: str = "General Technology"
+    description: Optional[str] = None
+    related_skills: List[str] = Field(default_factory=list)
+    aliases: List[str] = Field(default_factory=list)
+    catalog_skill_id: Optional[int] = None
+    source_ids: List[str] = Field(default_factory=list)
+    first_detected: datetime = Field(default_factory=utc_now)
+    last_updated: datetime = Field(default_factory=utc_now)
+
+
+class CareerRoleModel(BaseModel):
+    role_id: str  # normalized slug e.g. "data-analyst"
+    role_name: str
+    normalized_name: str
+    category: str = "Technology"
+    description: Optional[str] = None
+    required_skills: List[str] = Field(default_factory=list)
+    experience_level: str = "Entry-Mid"
+    industry: str = "Technology"
+    avg_salary: Optional[int] = None
+    demand_level: str = "Medium"
+    opportunity_count: int = 0
+    catalog_job_id: Optional[int] = None
+    source_ids: List[str] = Field(default_factory=list)
+    last_updated: datetime = Field(default_factory=utc_now)
+
+
+class SkillTrendModel(BaseModel):
+    skill_id: str
+    skill_name: str
+    category: str = "General Technology"
+    current_score: Optional[float] = None  # 0-100 only when sufficient evidence exists
+    previous_score: Optional[float] = None
+    growth_rate: Optional[float] = None  # percentage change vs previous window
+    demand_signals: Dict[str, Any] = Field(default_factory=dict)
+    confidence_score: float = 0.0  # 0.0 - 1.0
+    confidence_level: str = "Insufficient evidence"  # High confidence, Moderate confidence, Low confidence, Insufficient evidence
+    trend_status: str = "Insufficient data"  # Growing, Stable, Declining, Emerging, Insufficient data
+    source_attribution: List[Dict[str, Any]] = Field(default_factory=list)
+    calculation_date: str  # YYYY-MM-DD
+    last_updated: datetime = Field(default_factory=utc_now)
+
+
+class CareerOpportunityModel(BaseModel):
+    opportunity_id: str
+    title: str
+    normalized_title: str
+    organization: str
+    location: str = "Remote"
+    job_type: str = "Full-time"
+    required_skills: List[str] = Field(default_factory=list)
+    experience_level: str = "Unspecified"
+    industry: str = "Technology"
+    salary_info: Optional[str] = None
+    description_excerpt: Optional[str] = None
+    source_id: str
+    source_name: str
+    original_url: str
+    published_at: datetime
+    collected_at: datetime = Field(default_factory=utc_now)
+    expires_at: Optional[datetime] = None
+    expiration_status: str = "active"  # active, expiring_soon, expired
+    data_quality_score: float = 0.0
+    dedupe_key: str
+
+
+class LearningResourceModel(BaseModel):
+    resource_id: str
+    title: str
+    provider: str
+    skills_covered: List[str] = Field(default_factory=list)
+    resource_type: str = "Course"  # Course, Certification, Learning Path, Documentation, Guide
+    experience_level: Optional[str] = None
+    duration: Optional[str] = None
+    original_url: str
+    cost_information: Optional[str] = None  # populated ONLY when verified from source
+    is_free: Optional[bool] = None
+    source_id: str
+    source_name: str
+    last_verified: datetime = Field(default_factory=utc_now)
+
+
+class TrendHistoryModel(BaseModel):
+    snapshot_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    entity_id: str
+    entity_type: str  # skill, role, industry, market_summary
+    entity_name: str
+    score: Optional[float] = None
+    mention_count: int = 0
+    measurement_date: str  # YYYY-MM-DD
+    measured_at: datetime = Field(default_factory=utc_now)
+    supporting_data: Dict[str, Any] = Field(default_factory=dict)
+    confidence_score: float = 0.0
+    confidence_level: str = "Insufficient evidence"
+    trend_status: str = "Insufficient data"
+
+
+class EmergingSignalModel(BaseModel):
+    signal_id: str
+    title: str
+    signal_type: str  # rising_skill, new_role, declining_skill, emerging_tech, market_shift
+    summary: str
+    related_skills: List[str] = Field(default_factory=list)
+    evidence: Dict[str, Any] = Field(default_factory=dict)
+    source_id: str
+    source_name: str
+    original_url: Optional[str] = None
+    detected_at: datetime = Field(default_factory=utc_now)
+
+
+class IngestionRunModel(BaseModel):
+    run_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    trigger: str = "manual"  # scheduled, manual, startup
+    actor: str = "system:cie"
+    started_at: datetime = Field(default_factory=utc_now)
+    completed_at: Optional[datetime] = None
+    status: str = "running"  # running, completed, partial_success, failed, skipped
+    sources_attempted: List[Dict[str, Any]] = Field(default_factory=list)
+    records_collected: int = 0
+    records_added: int = 0
+    records_updated: int = 0
+    records_rejected: int = 0
+    rejected_samples: List[Dict[str, Any]] = Field(default_factory=list)
+    errors: List[Dict[str, Any]] = Field(default_factory=list)
+    trend_calculation_status: str = "pending"
+    duration_ms: Optional[int] = None

@@ -51,6 +51,15 @@ from ingestion import IngestionPipeline, CuratedPublicFeedAdapter, ManualUploadA
 from migration import run_data_migration
 from demo import SAMPLE_DEMO_PROFILE, SAMPLE_DEMO_GOALS, DemoSessionManager
 from rate_limit import rate_limiter
+from cie.normalization import normalize_skill_name, parse_verified_date
+from cie.engine import (
+    run_career_intelligence_ingestion,
+    get_intelligence_overview,
+    get_skill_intelligence_detail,
+    get_market_signal_lookup,
+    sync_source_registry,
+    compute_freshness_metadata,
+)
 
 load_dotenv(ROOT_DIR / '.env')
 
@@ -647,6 +656,16 @@ class TriggerSyncRequest(BaseModel):
     payload: Optional[Dict[str, List[Dict[str, Any]]]] = None
 
 
+class IntelligenceRefreshRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source_ids: Optional[List[str]] = Field(default=None, max_length=20)
+
+
+class ToggleSourceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool
+
+
 class AdminJobPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
     job_title: str = Field(..., min_length=2, max_length=150)
@@ -1040,7 +1059,30 @@ async def get_skills(
     difficulty: Optional[str] = Query(default=None, max_length=40)
 ):
     skills = await fetch_skills_from_db(include_unpublished=False)
-    filtered = skills
+    trend_map: Dict[str, Dict[str, Any]] = {}
+    if db is not None and getattr(db, "skill_trends", None) is not None:
+        try:
+            trends = await db.skill_trends.find({}, {"_id": 0}).to_list(500)
+            for t in trends:
+                trend_map[t["skill_id"]] = t
+        except Exception:
+            pass
+
+    enriched = []
+    for s in skills:
+        item = dict(s)
+        slug, _, _ = normalize_skill_name(item.get("skill_name", ""))
+        t = trend_map.get(slug)
+        if t:
+            item["trend_score"] = t.get("current_score")
+            item["trend_status"] = t.get("trend_status")
+            item["confidence_level"] = t.get("confidence_level")
+            item["growth_rate"] = t.get("growth_rate")
+            item["last_updated"] = t.get("last_updated")
+            item["source_attribution"] = t.get("source_attribution", [])
+        enriched.append(item)
+
+    filtered = enriched
     if category:
         filtered = [s for s in filtered if s.get('category', '').lower() == category.lower()]
     if difficulty:
@@ -1049,12 +1091,11 @@ async def get_skills(
 
 
 @api_router.get("/jigyasa/skills/{skill_id}")
-async def get_skill_detail(skill_id: int):
-    skills = await fetch_skills_from_db(include_unpublished=False)
-    skill = next((s for s in skills if s.get('skill_id') == skill_id), None)
-    if not skill:
+async def get_skill_detail(skill_id: str):
+    detail = await get_skill_intelligence_detail(skill_id, db=db)
+    if not detail:
         raise HTTPException(status_code=404, detail="Skill not found")
-    return skill
+    return detail
 
 
 @api_router.get("/jigyasa/jobs")
@@ -1091,14 +1132,33 @@ async def generate_career_recommendation(
     current_user: str = Depends(get_current_user)
 ):
     await rate_limiter.enforce(request, "margadarshak_recommend", limit=30, window_seconds=300, subject=current_user)
+    user_skills = req.skills
+    # If caller didn't pass skills in form, pull saved profile skills when available
+    if not user_skills:
+        try:
+            if current_user.startswith("guest_"):
+                session = await DemoSessionManager.get_session(current_user, db)
+                if session:
+                    user_skills = (session.get("profile") or {}).get("skills")
+            elif db is not None and getattr(db, "user_profiles", None) is not None:
+                prof = await db.user_profiles.find_one({"user_id": current_user}, {"_id": 0, "skills": 1})
+                if prof and prof.get("skills"):
+                    user_skills = prof["skills"]
+        except Exception:
+            pass
+
     return await evaluate_career_recommendations(
         marks_10th=req.marks_10th,
         marks_12th=req.marks_12th,
         gpa=req.gpa,
         backlogs=req.backlogs,
         domain=req.domain,
-        user_skills=req.skills,
-        preferred_city=req.city
+        user_skills=user_skills,
+        preferred_city=req.city,
+        budget=req.budget,
+        time_availability=req.time_availability,
+        future_goals=req.future_goals,
+        db=db,
     )
 
 
@@ -1109,7 +1169,11 @@ async def generate_roadmap(
     current_user: str = Depends(get_current_user)
 ):
     await rate_limiter.enforce(request, "margadarshak_roadmap", limit=30, window_seconds=300, subject=current_user)
-    return await generate_four_stage_roadmap(domain=req.domain)
+    return await generate_four_stage_roadmap(
+        domain=req.domain,
+        budget=req.budget,
+        time_availability=req.time_availability,
+    )
 
 
 async def call_grok_api(user_message: str, system_instruction: str) -> Optional[str]:
@@ -1443,39 +1507,102 @@ async def match_skills_to_jobs(
         raise HTTPException(status_code=400, detail="Maximum 50 skills allowed per request")
     cleaned_skills = [s.strip()[:60] for s in user_skills if isinstance(s, str) and s.strip()]
 
+    # Build canonical user skill set without distorting explainable match counts
+    user_norm_slugs = set()
+    user_norm_lower = set()
+    for s in cleaned_skills:
+        slug, canon, _ = normalize_skill_name(s)
+        if slug:
+            user_norm_slugs.add(slug)
+        if canon:
+            user_norm_lower.add(canon.lower())
+        user_norm_lower.add(s.lower())
+
     jobs = await fetch_jobs_from_db(include_unpublished=False)
+    market_lookup = await get_market_signal_lookup(db=db)
+    skills_signals = market_lookup.get("skills", {})
+    roles_signals = market_lookup.get("roles", {})
+
+    # Count live opportunity evidence per role/industry from CIE
+    live_opps: List[Dict[str, Any]] = []
+    if db is not None and getattr(db, "career_opportunities", None) is not None:
+        try:
+            all_opps = await db.career_opportunities.find({}, {"_id": 0}).to_list(500)
+            live_opps = [o for o in all_opps if o.get("expiration_status") != "expired"]
+        except Exception:
+            live_opps = []
+
     matched_jobs = []
-
     for job in jobs:
-        required_skills = set(job.get('skills_required', []))
-        user_skill_set = set(cleaned_skills)
+        req_list = [s for s in job.get('skills_required', []) if s and str(s).strip()]
+        matching_skills = []
+        missing_skills = []
 
-        matching_skills = required_skills.intersection(user_skill_set)
-        missing_skills = required_skills - user_skill_set
+        for req in req_list:
+            slug, canon, _ = normalize_skill_name(str(req))
+            if str(req).strip().lower() in user_norm_lower or slug in user_norm_slugs or canon.lower() in user_norm_lower:
+                matching_skills.append(req)
+            else:
+                missing_skills.append(req)
 
-        match_percentage = (len(matching_skills) / len(required_skills) * 100) if required_skills else 0
+        # Strictly explainable ratio: matched / total required (never inflated/deflated)
+        match_percentage = (len(matching_skills) / len(req_list) * 100.0) if req_list else 0.0
+
+        # Prioritize missing skills using live CIE demand score (or alphabetical if unavailable)
+        priority_gaps = []
+        for ms in missing_skills:
+            slug, canon, _ = normalize_skill_name(str(ms))
+            sig = skills_signals.get(slug) or skills_signals.get(canon.lower())
+            priority_gaps.append({
+                "skill": ms,
+                "market_score": sig.get("current_score") if sig else None,
+                "trend_status": sig.get("trend_status") if sig else "Catalog baseline",
+                "job_mentions": sig.get("demand_signals", {}).get("job_mentions", 0) if sig else 0,
+            })
+        priority_gaps.sort(key=lambda g: float(g.get("market_score") or 0), reverse=True)
+
+        # Match live opportunity evidence for this role or its industry
+        title_low = job.get("job_title", "").lower()
+        cat_low = job.get("category", "").lower()
+        related_live = [
+            o for o in live_opps
+            if title_low in o.get("normalized_title", "").lower()
+            or o.get("industry", "").lower() == cat_low
+            or any(sk in (o.get("required_skills") or []) for sk in req_list[:2])
+        ]
+        role_sig = roles_signals.get(title_low)
 
         if match_percentage > 0:
             matched_jobs.append({
                 "job": job,
                 "match_percentage": round(match_percentage, 1),
-                "matching_skills": list(matching_skills),
-                "missing_skills": list(missing_skills),
-                "skill_gap_count": len(missing_skills)
+                "matching_skills": matching_skills,
+                "missing_skills": missing_skills,
+                "skill_gap_count": len(missing_skills),
+                "priority_gaps": priority_gaps,
+                "suggested_improvement_sequence": [g["skill"] for g in priority_gaps],
+                "supporting_role_requirements": {
+                    "catalog_required_count": len(req_list),
+                    "live_matching_opportunities": len(related_live),
+                    "live_role_mentions": role_sig.get("opportunity_count", 0) if role_sig else 0,
+                    "formula": f"{len(matching_skills)}/{len(req_list)} required skills matched",
+                },
             })
 
-    matched_jobs.sort(key=lambda x: x['match_percentage'], reverse=True)
+    matched_jobs.sort(key=lambda x: (x['match_percentage'], x['supporting_role_requirements']['live_matching_opportunities']), reverse=True)
 
     return {
         "total_matches": len(matched_jobs),
         "matches": matched_jobs[:10],
-        "user_skills": cleaned_skills
+        "user_skills": cleaned_skills,
+        "market_intelligence_available": bool(market_lookup.get("available")),
+        "freshness": market_lookup.get("freshness"),
     }
 
 
 # ============= DRISHTIKON (CAREER INSIGHTS DASHBOARD) =============
 @api_router.get("/drishtikon/insights")
-async def get_career_insights():
+async def get_career_insights(days: int = Query(default=30, ge=7, le=365)):
     jobs = await fetch_jobs_from_db(include_unpublished=False)
 
     domain_count = {}
@@ -1494,6 +1621,62 @@ async def get_career_insights():
     skill_counts = Counter(all_skills)
     top_skills = skill_counts.most_common(10)
 
+    # Pull genuine CIE historical & live intelligence if database is available
+    skill_trends: List[Dict[str, Any]] = []
+    live_opps: List[Dict[str, Any]] = []
+    history_records: List[Dict[str, Any]] = []
+    sources: List[Dict[str, Any]] = []
+    runs: List[Dict[str, Any]] = []
+
+    if db is not None and getattr(db, "skill_trends", None) is not None:
+        try:
+            skill_trends = await db.skill_trends.find({}, {"_id": 0}).to_list(300)
+            all_opps = await db.career_opportunities.find({}, {"_id": 0}).to_list(500)
+            live_opps = [o for o in all_opps if o.get("expiration_status") != "expired"]
+            cutoff_str = (utc_now() - timedelta(days=days)).strftime("%Y-%m-%d")
+            raw_hist = await db.trend_history.find({}, {"_id": 0}).sort("measurement_date", 1).to_list(3000)
+            history_records = [h for h in raw_hist if h.get("measurement_date", "") >= cutoff_str]
+            sources = await db.intelligence_sources.find({}, {"_id": 0}).to_list(50)
+            runs = await db.ingestion_runs.find({}, {"_id": 0}).sort("started_at", -1).limit(5).to_list(5)
+        except Exception as exc:
+            logger.warning(f"Drishtikon CIE fetch partial fallback: {type(exc).__name__}")
+
+    # Build genuine skill trends list (scored first)
+    scored_trends = sorted(
+        [t for t in skill_trends if t.get("current_score") is not None],
+        key=lambda t: t["current_score"],
+        reverse=True,
+    )
+
+    # Live industry distribution from real career_opportunities
+    industry_counts: Dict[str, int] = {}
+    for opp in live_opps:
+        ind = opp.get("industry") or "Software Engineering"
+        industry_counts[ind] = industry_counts.get(ind, 0) + 1
+
+    # Group genuine historical records by measurement_date for top skills (never fabricated)
+    skill_hist = [h for h in history_records if h.get("entity_type") == "skill" and h.get("score") is not None]
+    distinct_dates = sorted({h["measurement_date"] for h in skill_hist})
+    top_skill_ids = [t["skill_id"] for t in scored_trends[:5]]
+
+    # Trend series grouped by date -> {date, <skill_name>: score}
+    date_series_map: Dict[str, Dict[str, Any]] = {}
+    for h in skill_hist:
+        if top_skill_ids and h.get("entity_id") not in top_skill_ids:
+            continue
+        mdate = h["measurement_date"]
+        row = date_series_map.setdefault(mdate, {"date": mdate})
+        row[h["entity_name"]] = h["score"]
+
+    trend_series = [date_series_map[d] for d in sorted(date_series_map.keys())]
+    tracked_skill_names = [t["skill_name"] for t in scored_trends[:5]]
+
+    # Emerging vs Established counts (real calculated statuses)
+    status_breakdown = dict(Counter(t.get("trend_status", "Insufficient data") for t in skill_trends))
+    confidence_breakdown = dict(Counter(t.get("confidence_level", "Insufficient evidence") for t in skill_trends))
+
+    freshness = compute_freshness_metadata(sources, runs)
+
     return {
         "trending_domains": [
             {"domain": k, "job_count": v} for k, v in sorted(domain_count.items(), key=lambda x: x[1], reverse=True)
@@ -1506,8 +1689,34 @@ async def get_career_insights():
         "high_demand_count": len(high_demand_jobs),
         "top_emerging_skills": [{"skill": skill, "demand": count} for skill, count in top_skills],
         "total_jobs_analyzed": len(jobs),
-        "last_updated": utc_now().isoformat(),
-        "source": "mongodb_live_catalog"
+        "last_updated": freshness.get("last_successful_update") or utc_now().isoformat(),
+        "source": "mongodb_cie_and_catalog" if scored_trends else "mongodb_live_catalog",
+        "cie_analytics": {
+            "available": len(scored_trends) > 0 or len(live_opps) > 0,
+            "active_opportunities_count": len(live_opps),
+            "scored_skills_count": len(scored_trends),
+            "top_scored_skills": scored_trends[:12],
+            "industry_distribution": [
+                {"industry": k, "opportunity_count": v}
+                for k, v in sorted(industry_counts.items(), key=lambda x: x[1], reverse=True)
+            ],
+            "status_breakdown": status_breakdown,
+            "confidence_breakdown": confidence_breakdown,
+            "history": {
+                "has_sufficient_history": len(distinct_dates) >= 2,
+                "measurement_dates_count": len(distinct_dates),
+                "measurement_dates": distinct_dates,
+                "tracked_skills": tracked_skill_names,
+                "series": trend_series,
+            },
+            "source_coverage": {
+                "total_sources": len(sources),
+                "healthy_sources": freshness.get("sources_healthy", 0),
+                "degraded_or_failing": freshness.get("sources_degraded_or_failing", 0),
+                "unconfigured": freshness.get("sources_unconfigured", 0),
+            },
+            "freshness": freshness,
+        },
     }
 
 
@@ -1899,6 +2108,22 @@ async def get_admin_statistics(admin_email: str = Depends(get_current_admin)):
     recent_users = await db.users.find({}, {"_id": 0, "password_hash": 0}).sort("created_at", -1).limit(5).to_list(5)
     last_sync = await db.sync_runs.find_one(sort=[("started_at", -1)], projection={"_id": 0})
 
+    cie_summary = {}
+    if getattr(db, "intelligence_sources", None) is not None:
+        try:
+            sources = await db.intelligence_sources.find({}, {"_id": 0}).to_list(100)
+            runs = await db.ingestion_runs.find({}, {"_id": 0}).sort("started_at", -1).limit(5).to_list(5)
+            freshness = compute_freshness_metadata(sources, runs)
+            cie_summary = {
+                "active_opportunities": await db.career_opportunities.count_documents({"expiration_status": {"$ne": "expired"}}) if hasattr(db.career_opportunities, "count_documents") else 0,
+                "skill_trends": await db.skill_trends.count_documents({}),
+                "learning_resources": await db.learning_resources.count_documents({}),
+                "latest_run": runs[0] if runs else None,
+                "freshness": freshness,
+            }
+        except Exception:
+            cie_summary = {}
+
     return {
         "total_users": total_users,
         "total_skills": total_skills,
@@ -1906,7 +2131,8 @@ async def get_admin_statistics(admin_email: str = Depends(get_current_admin)):
         "total_courses": total_courses,
         "total_colleges": total_colleges,
         "recent_users": recent_users,
-        "last_sync": last_sync
+        "last_sync": last_sync,
+        "cie": cie_summary,
     }
 
 
@@ -2308,6 +2534,443 @@ async def admin_get_audit_logs(
     check_db()
     logs = await db.audit_logs.find({}, {"_id": 0}).sort("timestamp", -1).limit(limit).to_list(limit)
     return {"logs": logs}
+
+
+# ============= CAREER INTELLIGENCE ENGINE (CIE) ENDPOINTS =============
+
+@api_router.get("/intelligence/overview")
+async def intelligence_overview(request: Request):
+    await rate_limiter.enforce(request, "cie_read", limit=60, window_seconds=60)
+    return await get_intelligence_overview(db=db)
+
+
+@api_router.get("/intelligence/trending-skills")
+async def intelligence_trending_skills(
+    request: Request,
+    category: Optional[str] = Query(default=None, max_length=80),
+    trend_status: Optional[str] = Query(default=None, max_length=40),
+    confidence: Optional[str] = Query(default=None, max_length=40),
+    search: Optional[str] = Query(default=None, max_length=100),
+    include_insufficient: bool = Query(default=True),
+    page: int = Query(default=1, ge=1, le=100),
+    limit: int = Query(default=24, ge=1, le=100),
+):
+    await rate_limiter.enforce(request, "cie_read", limit=60, window_seconds=60)
+    if db is None or getattr(db, "skill_trends", None) is None:
+        return {"items": [], "total": 0, "page": page, "limit": limit, "total_pages": 0}
+
+    trends = await db.skill_trends.find({}, {"_id": 0}).to_list(500)
+    sources = await db.intelligence_sources.find({}, {"_id": 0}).to_list(50) if getattr(db, "intelligence_sources", None) is not None else []
+    runs = await db.ingestion_runs.find({}, {"_id": 0}).sort("started_at", -1).limit(5).to_list(5) if getattr(db, "ingestion_runs", None) is not None else []
+
+    filtered = trends
+    if not include_insufficient:
+        filtered = [t for t in filtered if t.get("current_score") is not None]
+    if category and category.lower() != "all":
+        filtered = [t for t in filtered if category.lower() in t.get("category", "").lower()]
+    if trend_status and trend_status.lower() != "all":
+        filtered = [t for t in filtered if t.get("trend_status", "").lower() == trend_status.lower()]
+    if confidence and confidence.lower() != "all":
+        filtered = [t for t in filtered if confidence.lower() in t.get("confidence_level", "").lower()]
+    if search:
+        q = search.strip().lower()
+        filtered = [t for t in filtered if q in t.get("skill_name", "").lower() or q in t.get("category", "").lower()]
+
+    filtered.sort(
+        key=lambda t: (
+            1 if t.get("current_score") is not None else 0,
+            float(t.get("current_score") or 0),
+            float(t.get("confidence_score") or 0),
+        ),
+        reverse=True,
+    )
+
+    total = len(filtered)
+    start = (page - 1) * limit
+    items = filtered[start : start + limit]
+    return {
+        "items": items,
+        "total": total,
+        "page": page,
+        "limit": limit,
+        "total_pages": (total + limit - 1) // limit if total else 0,
+        "freshness": compute_freshness_metadata(sources, runs),
+    }
+
+
+@api_router.get("/intelligence/skills/{skill_id}")
+async def intelligence_skill_detail(request: Request, skill_id: str):
+    await rate_limiter.enforce(request, "cie_read", limit=60, window_seconds=60)
+    detail = await get_skill_intelligence_detail(skill_id, db=db)
+    if not detail:
+        raise HTTPException(status_code=404, detail="Skill not found")
+    return detail
+
+
+@api_router.get("/intelligence/roles")
+async def intelligence_roles(
+    request: Request,
+    industry: Optional[str] = Query(default=None, max_length=80),
+    experience_level: Optional[str] = Query(default=None, max_length=40),
+    search: Optional[str] = Query(default=None, max_length=100),
+    page: int = Query(default=1, ge=1, le=100),
+    limit: int = Query(default=24, ge=1, le=100),
+):
+    await rate_limiter.enforce(request, "cie_read", limit=60, window_seconds=60)
+    if db is None or getattr(db, "career_roles", None) is None:
+        return {"items": [], "total": 0, "page": page, "limit": limit, "total_pages": 0}
+
+    roles = await db.career_roles.find({}, {"_id": 0}).sort("opportunity_count", -1).to_list(300)
+    filtered = roles
+    if industry and industry.lower() != "all":
+        filtered = [r for r in filtered if industry.lower() in r.get("industry", "").lower()]
+    if experience_level and experience_level.lower() != "all":
+        filtered = [r for r in filtered if r.get("experience_level", "").lower() == experience_level.lower()]
+    if search:
+        q = search.strip().lower()
+        filtered = [
+            r for r in filtered
+            if q in r.get("role_name", "").lower()
+            or q in r.get("industry", "").lower()
+            or any(q in sk.lower() for sk in r.get("required_skills", []))
+        ]
+
+    total = len(filtered)
+    start = (page - 1) * limit
+    return {
+        "items": filtered[start : start + limit],
+        "total": total,
+        "page": page,
+        "limit": limit,
+        "total_pages": (total + limit - 1) // limit if total else 0,
+    }
+
+
+@api_router.get("/intelligence/opportunities")
+async def intelligence_opportunities(
+    request: Request,
+    industry: Optional[str] = Query(default=None, max_length=80),
+    skill: Optional[str] = Query(default=None, max_length=80),
+    experience_level: Optional[str] = Query(default=None, max_length=40),
+    job_type: Optional[str] = Query(default=None, max_length=40),
+    location: Optional[str] = Query(default=None, max_length=80),
+    days: Optional[int] = Query(default=None, ge=1, le=90),
+    search: Optional[str] = Query(default=None, max_length=100),
+    page: int = Query(default=1, ge=1, le=100),
+    limit: int = Query(default=24, ge=1, le=100),
+):
+    await rate_limiter.enforce(request, "cie_read", limit=60, window_seconds=60)
+    if db is None or getattr(db, "career_opportunities", None) is None:
+        return {"items": [], "total": 0, "page": page, "limit": limit, "total_pages": 0}
+
+    all_opps = await db.career_opportunities.find({}, {"_id": 0}).sort("published_at", -1).to_list(1000)
+    # Filter expired listings & unverified URLs
+    filtered = [o for o in all_opps if o.get("expiration_status") != "expired" and o.get("original_url") and o.get("source_id")]
+
+    if industry and industry.lower() != "all":
+        filtered = [o for o in filtered if industry.lower() in o.get("industry", "").lower()]
+    if skill:
+        slug, canon, _ = normalize_skill_name(skill)
+        filtered = [
+            o for o in filtered
+            if any(normalize_skill_name(rs)[0] == slug or canon.lower() in rs.lower() for rs in o.get("required_skills", []))
+        ]
+    if experience_level and experience_level.lower() != "all":
+        filtered = [o for o in filtered if o.get("experience_level", "").lower() == experience_level.lower()]
+    if job_type and job_type.lower() != "all":
+        filtered = [o for o in filtered if job_type.lower() in o.get("job_type", "").lower()]
+    if location and location.lower() != "all":
+        filtered = [o for o in filtered if location.lower() in o.get("location", "").lower()]
+    if days is not None:
+        cutoff = utc_now() - timedelta(days=days)
+        kept = []
+        for o in filtered:
+            pdt = parse_verified_date(o.get("published_at"))
+            if pdt and pdt >= cutoff:
+                kept.append(o)
+        filtered = kept
+    if search:
+        q = search.strip().lower()
+        filtered = [
+            o for o in filtered
+            if q in o.get("title", "").lower()
+            or q in o.get("organization", "").lower()
+            or q in o.get("industry", "").lower()
+            or any(q in rs.lower() for rs in o.get("required_skills", []))
+        ]
+
+    total = len(filtered)
+    start = (page - 1) * limit
+    return {
+        "items": filtered[start : start + limit],
+        "total": total,
+        "page": page,
+        "limit": limit,
+        "total_pages": (total + limit - 1) // limit if total else 0,
+    }
+
+
+@api_router.get("/intelligence/resources")
+async def intelligence_resources(
+    request: Request,
+    skill: Optional[str] = Query(default=None, max_length=80),
+    resource_type: Optional[str] = Query(default=None, max_length=40),
+    free_only: bool = Query(default=False),
+    search: Optional[str] = Query(default=None, max_length=100),
+    page: int = Query(default=1, ge=1, le=100),
+    limit: int = Query(default=24, ge=1, le=100),
+):
+    await rate_limiter.enforce(request, "cie_read", limit=60, window_seconds=60)
+    if db is None or getattr(db, "learning_resources", None) is None:
+        return {"items": [], "total": 0, "page": page, "limit": limit, "total_pages": 0}
+
+    resources = await db.learning_resources.find({}, {"_id": 0}).sort("last_verified", -1).to_list(500)
+    filtered = [r for r in resources if r.get("original_url") and r.get("source_id")]
+
+    if skill:
+        slug, canon, _ = normalize_skill_name(skill)
+        filtered = [
+            r for r in filtered
+            if any(normalize_skill_name(sk)[0] == slug or canon.lower() in sk.lower() for sk in r.get("skills_covered", []))
+        ]
+    if resource_type and resource_type.lower() != "all":
+        filtered = [r for r in filtered if resource_type.lower() in r.get("resource_type", "").lower()]
+    if free_only:
+        filtered = [r for r in filtered if r.get("is_free") is True]
+    if search:
+        q = search.strip().lower()
+        filtered = [
+            r for r in filtered
+            if q in r.get("title", "").lower()
+            or q in r.get("provider", "").lower()
+            or any(q in sk.lower() for sk in r.get("skills_covered", []))
+        ]
+
+    total = len(filtered)
+    start = (page - 1) * limit
+    return {
+        "items": filtered[start : start + limit],
+        "total": total,
+        "page": page,
+        "limit": limit,
+        "total_pages": (total + limit - 1) // limit if total else 0,
+    }
+
+
+@api_router.get("/intelligence/trends/history")
+async def intelligence_trends_history(
+    request: Request,
+    entity_type: Optional[Literal["skill", "industry", "role"]] = Query(default="skill"),
+    entity_id: Optional[str] = Query(default=None, max_length=80),
+    days: int = Query(default=30, ge=1, le=365),
+):
+    await rate_limiter.enforce(request, "cie_read", limit=60, window_seconds=60)
+    if db is None or getattr(db, "trend_history", None) is None:
+        return {"records": [], "distinct_dates": [], "has_sufficient_history": False}
+
+    query: Dict[str, Any] = {}
+    if entity_type:
+        query["entity_type"] = entity_type
+    if entity_id:
+        query["entity_id"] = entity_id.strip().lower()
+
+    cutoff = (utc_now() - timedelta(days=days)).strftime("%Y-%m-%d")
+    raw = await db.trend_history.find(query, {"_id": 0}).sort("measurement_date", 1).to_list(2000)
+    records = [r for r in raw if r.get("measurement_date", "") >= cutoff]
+    dates = sorted({r["measurement_date"] for r in records if r.get("measurement_date")})
+    return {
+        "records": records,
+        "distinct_dates": dates,
+        "has_sufficient_history": len(dates) >= 2,
+    }
+
+
+@api_router.get("/intelligence/sources/status")
+async def intelligence_sources_status(request: Request):
+    """Public sanitized attribution & source health overview (no secrets or internal diagnostics)."""
+    await rate_limiter.enforce(request, "cie_read", limit=60, window_seconds=60)
+    if db is None or getattr(db, "intelligence_sources", None) is None:
+        return {"sources": [], "freshness": compute_freshness_metadata([], [])}
+
+    sources = await db.intelligence_sources.find({}, {"_id": 0}).sort("source_id", 1).to_list(100)
+    runs = await db.ingestion_runs.find({}, {"_id": 0}).sort("started_at", -1).limit(5).to_list(5) if getattr(db, "ingestion_runs", None) is not None else []
+    sanitized = [
+        {
+            "source_id": s.get("source_id"),
+            "source_name": s.get("source_name"),
+            "source_type": s.get("source_type"),
+            "source_url": s.get("source_url"),
+            "source_status": s.get("source_status"),
+            "refresh_frequency": s.get("refresh_frequency"),
+            "reliability_score": s.get("reliability_score"),
+            "last_successful_fetch": s.get("last_successful_fetch"),
+            "records_last_run": s.get("records_last_run", 0),
+            "license_notes": s.get("license_notes"),
+        }
+        for s in sources
+    ]
+    return {
+        "sources": sanitized,
+        "freshness": compute_freshness_metadata(sources, runs),
+    }
+
+
+@api_router.get("/intelligence/health")
+async def intelligence_health(request: Request):
+    await rate_limiter.enforce(request, "cie_read", limit=60, window_seconds=60)
+    if db is None or getattr(db, "intelligence_sources", None) is None:
+        return {"status": "unavailable", "freshness": compute_freshness_metadata([], [])}
+
+    sources = await db.intelligence_sources.find({}, {"_id": 0}).to_list(100)
+    runs = await db.ingestion_runs.find({}, {"_id": 0}).sort("started_at", -1).limit(5).to_list(5) if getattr(db, "ingestion_runs", None) is not None else []
+    freshness = compute_freshness_metadata(sources, runs)
+    latest = runs[0] if runs else None
+    return {
+        "status": "stale" if freshness["is_stale"] else "healthy",
+        "latest_run_status": latest.get("status") if latest else "never_run",
+        "freshness": freshness,
+    }
+
+
+@api_router.get("/admin/intelligence/status")
+async def admin_intelligence_status(admin_email: str = Depends(get_current_admin)):
+    check_db()
+    await sync_source_registry(db)
+    sources = await db.intelligence_sources.find({}, {"_id": 0}).sort("source_id", 1).to_list(100)
+    runs = await db.ingestion_runs.find({}, {"_id": 0}).sort("started_at", -1).limit(15).to_list(15)
+    freshness = compute_freshness_metadata(sources, runs)
+    failed_sources = [s for s in sources if s.get("source_status") in ("degraded", "failing")]
+    active_opps = await db.career_opportunities.count_documents({"expiration_status": {"$ne": "expired"}})
+    total_trends = await db.skill_trends.count_documents({})
+    total_resources = await db.learning_resources.count_documents({})
+    total_history = await db.trend_history.count_documents({})
+
+    # Strip env var values (only show env var names if unconfigured, never values)
+    return {
+        "freshness": freshness,
+        "latest_run": runs[0] if runs else None,
+        "recent_runs": runs,
+        "sources": sources,
+        "failed_sources": failed_sources,
+        "counts": {
+            "active_opportunities": active_opps,
+            "skill_trends": total_trends,
+            "learning_resources": total_resources,
+            "trend_history_snapshots": total_history,
+        },
+    }
+
+
+@api_router.post("/admin/intelligence/refresh")
+async def admin_intelligence_refresh(
+    request: Request,
+    req: Optional[IntelligenceRefreshRequest] = None,
+    admin_email: str = Depends(get_current_admin),
+):
+    check_db()
+    await rate_limiter.enforce(request, "admin_cie_refresh", limit=10, window_seconds=300, subject=admin_email)
+
+    source_ids = req.source_ids if req else None
+    result = await run_career_intelligence_ingestion(
+        db=db,
+        trigger="manual_admin",
+        actor=f"admin:{admin_email}",
+        source_filter=source_ids,
+    )
+    if result.get("status") == "skipped":
+        return JSONResponse(
+            status_code=409,
+            content={"message": "An ingestion run is already in progress.", "run": result},
+        )
+
+    await db.audit_logs.insert_one(
+        AuditLogModel(
+            action="ingest",
+            collection_name="career_intelligence",
+            entity_id=result.get("run_id", "unknown"),
+            actor=admin_email,
+            changes={
+                "status": result.get("status"),
+                "collected": result.get("records_collected"),
+                "added": result.get("records_added"),
+                "updated": result.get("records_updated"),
+                "rejected": result.get("records_rejected"),
+            },
+        ).model_dump()
+    )
+    return {
+        "message": f"Career intelligence refresh finished ({result.get('status')})",
+        "run": result,
+    }
+
+
+@api_router.patch("/admin/intelligence/sources/{source_id}")
+async def admin_toggle_intelligence_source(
+    source_id: str,
+    req: ToggleSourceRequest,
+    admin_email: str = Depends(get_current_admin),
+):
+    check_db()
+    res = await db.intelligence_sources.update_one(
+        {"source_id": source_id},
+        {"$set": {"enabled": req.enabled, "updated_at": utc_now().isoformat()}},
+    )
+    if res.matched_count == 0:
+        raise HTTPException(status_code=404, detail="Intelligence source not found")
+    await db.audit_logs.insert_one(
+        AuditLogModel(
+            action="status_change",
+            collection_name="intelligence_sources",
+            entity_id=source_id,
+            actor=admin_email,
+            changes={"enabled": req.enabled},
+        ).model_dump()
+    )
+    cache.invalidate("cie_")
+    return {"message": f"Source {source_id} {'enabled' if req.enabled else 'disabled'}"}
+
+
+@api_router.api_route("/cron/intelligence", methods=["GET", "POST"])
+async def cron_trigger_intelligence(
+    request: Request,
+    authorization: Optional[str] = Header(None, alias="Authorization"),
+    category: Literal["all", "jobs", "skills", "resources", "emerging"] = Query(default="all"),
+):
+    """
+    Protected scheduled-cron endpoint (compatible with Vercel Cron / external schedulers).
+    Strictly requires Authorization: Bearer <CRON_SECRET> matching CRON_SECRET env var.
+    """
+    cron_secret = os.environ.get("CRON_SECRET", "").strip()
+    if not cron_secret or len(cron_secret) < 16:
+        raise HTTPException(status_code=503, detail="Scheduled cron trigger is not configured.")
+
+    token = ""
+    if authorization and authorization.startswith("Bearer "):
+        token = authorization[7:].strip()
+    if not token or not secrets.compare_digest(token, cron_secret):
+        raise HTTPException(status_code=401, detail="Unauthorized cron invocation")
+
+    check_db()
+    source_filter = None
+    if category != "all":
+        from cie.sources import get_registered_sources
+        cat_map = {
+            "jobs": "job_market",
+            "skills": "skill_intelligence",
+            "resources": "learning_resource",
+            "emerging": "emerging_tech",
+        }
+        target_type = cat_map.get(category)
+        if target_type:
+            source_filter = [s.metadata.source_id for s in get_registered_sources() if s.metadata.source_type == target_type]
+
+    result = await run_career_intelligence_ingestion(
+        db=db,
+        trigger=f"cron:{category}",
+        actor="system:cron",
+        source_filter=source_filter,
+    )
+    return {"message": f"Cron ingestion {result.get('status')}", "run": result}
 
 
 # Include router

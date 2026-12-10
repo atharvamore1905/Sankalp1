@@ -30,6 +30,8 @@ import {
   StatCard,
   StatusBadge,
   LoadingState,
+  FreshnessBanner,
+  formatIntelligenceTimestamp,
 } from "@/components/ds";
 
 const AdminDashboard = () => {
@@ -43,8 +45,10 @@ const AdminDashboard = () => {
   const [courses, setCourses] = useState([]);
   const [syncHistory, setSyncHistory] = useState([]);
   const [auditLogs, setAuditLogs] = useState([]);
+  const [cieStatus, setCieStatus] = useState(null);
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
+  const [refreshingCie, setRefreshingCie] = useState(false);
   const [migrating, setMigrating] = useState(false);
 
   const [activeTab, setActiveTab] = useState("statistics");
@@ -88,7 +92,7 @@ const AdminDashboard = () => {
 
   const fetchData = async () => {
     try {
-      const [statsRes, collegesRes, skillsRes, jobsRes, coursesRes, syncRes, auditRes] =
+      const [statsRes, collegesRes, skillsRes, jobsRes, coursesRes, syncRes, auditRes, cieRes] =
         await Promise.all([
           axios.get(`${API}/admin/statistics`, { withCredentials: true }),
           axios.get(`${API}/admin/colleges`, { withCredentials: true }),
@@ -97,6 +101,7 @@ const AdminDashboard = () => {
           axios.get(`${API}/admin/courses`, { withCredentials: true }),
           axios.get(`${API}/admin/sync/history`, { withCredentials: true }),
           axios.get(`${API}/admin/audit-logs`, { withCredentials: true }),
+          axios.get(`${API}/admin/intelligence/status`, { withCredentials: true }).catch(() => ({ data: null })),
         ]);
 
       setStatistics(statsRes.data);
@@ -106,6 +111,7 @@ const AdminDashboard = () => {
       setCourses(coursesRes.data?.courses || []);
       setSyncHistory(syncRes.data?.history || []);
       setAuditLogs(auditRes.data?.logs || []);
+      setCieStatus(cieRes?.data || null);
     } catch (error) {
       if (error.response?.status === 401 || error.response?.status === 403) {
         toast.error("Administrator session expired or unauthorized.");
@@ -139,6 +145,37 @@ const AdminDashboard = () => {
       toast.error(formatApiError(error, "Sync failed"));
     } finally {
       setSyncing(false);
+    }
+  };
+
+  const handleRefreshCie = async () => {
+    setRefreshingCie(true);
+    try {
+      const res = await axios.post(
+        `${API}/admin/intelligence/refresh`,
+        {},
+        { withCredentials: true, headers: getHeaders() }
+      );
+      toast.success(res.data.message || "Career Intelligence refresh complete!");
+      await fetchData();
+    } catch (error) {
+      toast.error(formatApiError(error, "Career Intelligence refresh failed"));
+    } finally {
+      setRefreshingCie(false);
+    }
+  };
+
+  const handleToggleCieSource = async (sourceId, nextEnabled) => {
+    try {
+      await axios.patch(
+        `${API}/admin/intelligence/sources/${encodeURIComponent(sourceId)}`,
+        { enabled: nextEnabled },
+        { withCredentials: true, headers: getHeaders() }
+      );
+      toast.success(`Source ${sourceId} ${nextEnabled ? "enabled" : "disabled"}`);
+      await fetchData();
+    } catch (error) {
+      toast.error(formatApiError(error, "Failed to update source status"));
     }
   };
 
@@ -334,6 +371,18 @@ const AdminDashboard = () => {
 
           <div className="flex flex-wrap items-center gap-2.5">
             <Button
+              onClick={handleRefreshCie}
+              disabled={refreshingCie}
+              className="bg-[#0D7377] text-white hover:bg-[#0A5C60]"
+              data-testid="btn-admin-refresh-cie"
+            >
+              <RefreshCw
+                className={`h-4 w-4 ${refreshingCie ? "animate-spin" : ""}`}
+                aria-hidden="true"
+              />
+              <span>{refreshingCie ? "Refreshing CIE..." : "Refresh Career Intelligence"}</span>
+            </Button>
+            <Button
               onClick={handleTriggerSync}
               variant="outline"
               disabled={syncing}
@@ -374,6 +423,7 @@ const AdminDashboard = () => {
           <TabsList className="flex h-auto flex-wrap justify-start gap-1.5 rounded-xl border border-[#E1E5E2] bg-white p-1.5">
             {[
               { value: "statistics", label: "Overview" },
+              { value: "intelligence", label: "Career Intelligence" },
               { value: "jobs", label: `Jobs (${jobs.length})` },
               { value: "skills", label: `Skills (${skills.length})` },
               {
@@ -427,24 +477,35 @@ const AdminDashboard = () => {
               <div>
                 <h2 className="flex items-center gap-2 font-display text-lg font-bold text-[#021227]">
                   <Activity className="h-5 w-5 text-[#0D7377]" aria-hidden="true" />
-                  <span>Automated Data Pipeline Status</span>
+                  <span>Career Intelligence Engine Status</span>
                 </h2>
                 <p className="mt-1 text-sm text-[#667477]">
-                  MongoDB Atlas serves as the catalog source of truth with deterministic scoring integration.
-                  {statistics?.last_sync &&
-                    ` Last sync: ${new Date(
-                      statistics.last_sync.started_at
-                    ).toLocaleString()} (${statistics.last_sync.status})`}
+                  Live market intelligence ({cieStatus?.counts?.active_opportunities ?? 0} active opportunities,{" "}
+                  {cieStatus?.counts?.skill_trends ?? 0} scored skill trends,{" "}
+                  {cieStatus?.counts?.learning_resources ?? 0} resources).
+                  {cieStatus?.freshness?.last_successful_update
+                    ? ` Last refreshed: ${formatIntelligenceTimestamp(cieStatus.freshness.last_successful_update)}.`
+                    : " Not yet refreshed."}
                 </p>
               </div>
-              <Button
-                size="sm"
-                onClick={handleTriggerSync}
-                disabled={syncing}
-                className="bg-[#0D7377] text-white hover:bg-[#0A5C60]"
-              >
-                Run Ingestion Pipeline
-              </Button>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  size="sm"
+                  onClick={() => setActiveTab("intelligence")}
+                  variant="outline"
+                  className="border-[#021227] text-[#021227]"
+                >
+                  Inspect Sources
+                </Button>
+                <Button
+                  size="sm"
+                  onClick={handleRefreshCie}
+                  disabled={refreshingCie}
+                  className="bg-[#0D7377] text-white hover:bg-[#0A5C60]"
+                >
+                  {refreshingCie ? "Refreshing..." : "Refresh CIE Now"}
+                </Button>
+              </div>
             </div>
 
             {statistics?.recent_users && statistics.recent_users.length > 0 && (
@@ -478,6 +539,200 @@ const AdminDashboard = () => {
                 </div>
               </div>
             )}
+          </TabsContent>
+
+          {/* CAREER INTELLIGENCE ENGINE MONITORING */}
+          <TabsContent value="intelligence" className="space-y-6" data-testid="admin-cie-tab">
+            <FreshnessBanner freshness={cieStatus?.freshness} />
+
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              <StatCard
+                label="Active Opportunities"
+                value={cieStatus?.counts?.active_opportunities ?? 0}
+                icon={Briefcase}
+                tone="teal"
+              />
+              <StatCard
+                label="Scored Skill Trends"
+                value={cieStatus?.counts?.skill_trends ?? 0}
+                icon={Award}
+                tone="navy"
+              />
+              <StatCard
+                label="Learning Resources"
+                value={cieStatus?.counts?.learning_resources ?? 0}
+                icon={BookOpen}
+                tone="teal"
+              />
+              <StatCard
+                label="History Snapshots"
+                value={cieStatus?.counts?.trend_history_snapshots ?? 0}
+                icon={Activity}
+                tone="neutral"
+              />
+            </div>
+
+            {cieStatus?.failed_sources?.length > 0 && (
+              <div
+                role="alert"
+                className="rounded-xl border border-[#F0C1BF] bg-[#FCECEB] p-4 text-sm text-[#A22C28]"
+              >
+                <p className="font-semibold">
+                  {cieStatus.failed_sources.length} source(s) experiencing failures:
+                </p>
+                <ul className="mt-1 list-disc pl-5 text-xs">
+                  {cieStatus.failed_sources.map((fs) => (
+                    <li key={fs.source_id}>
+                      <strong>{fs.source_name}</strong> ({fs.source_status}): {fs.error_message || "Fetch error"}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            <div className="surface-card overflow-hidden p-6 space-y-4">
+              <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+                <div>
+                  <h2 className="font-display text-xl font-bold text-[#021227]">
+                    External Intelligence Sources Health
+                  </h2>
+                  <p className="text-xs text-[#667477]">
+                    Source reliability, update frequency, and operational status (credentials never exposed)
+                  </p>
+                </div>
+                <Button
+                  size="sm"
+                  onClick={handleRefreshCie}
+                  disabled={refreshingCie}
+                  className="bg-[#0D7377] text-white hover:bg-[#0A5C60]"
+                >
+                  <RefreshCw
+                    className={`h-4 w-4 ${refreshingCie ? "animate-spin" : ""}`}
+                    aria-hidden="true"
+                  />
+                  <span>{refreshingCie ? "Running Ingestion..." : "Trigger CIE Refresh"}</span>
+                </Button>
+              </div>
+
+              <div className="overflow-x-auto rounded-xl border border-[#E1E5E2]">
+                <table className="w-full text-left text-sm">
+                  <thead className="bg-[#FAF8F3] text-xs font-semibold uppercase text-[#667477]">
+                    <tr>
+                      <th scope="col" className="px-4 py-3">Source</th>
+                      <th scope="col" className="px-4 py-3">Type</th>
+                      <th scope="col" className="px-4 py-3">Status</th>
+                      <th scope="col" className="px-4 py-3">Reliability</th>
+                      <th scope="col" className="px-4 py-3">Last Success</th>
+                      <th scope="col" className="px-4 py-3">Records</th>
+                      <th scope="col" className="px-4 py-3">Control</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#E1E5E2]">
+                    {(cieStatus?.sources || []).map((src) => (
+                      <tr key={src.source_id}>
+                        <td className="px-4 py-3 font-medium text-[#021227]">
+                          <div>{src.source_name}</div>
+                          {src.error_message && (
+                            <div className="text-[11px] text-[#667477]">{src.error_message}</div>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 text-xs text-[#667477]">{src.source_type}</td>
+                        <td className="px-4 py-3">
+                          <StatusBadge
+                            variant={
+                              src.source_status === "healthy"
+                                ? "teal"
+                                : src.source_status === "failing"
+                                ? "danger"
+                                : src.source_status === "degraded"
+                                ? "warning"
+                                : "neutral"
+                            }
+                          >
+                            {src.source_status}
+                          </StatusBadge>
+                        </td>
+                        <td className="px-4 py-3 tabular-nums">
+                          {Math.round((src.reliability_score || 0) * 100)}%
+                        </td>
+                        <td className="px-4 py-3 text-xs tabular-nums">
+                          {formatIntelligenceTimestamp(src.last_successful_fetch)}
+                        </td>
+                        <td className="px-4 py-3 tabular-nums">{src.records_last_run ?? 0}</td>
+                        <td className="px-4 py-3">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => handleToggleCieSource(src.source_id, !src.enabled)}
+                            className="text-xs"
+                          >
+                            {src.enabled ? "Disable" : "Enable"}
+                          </Button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div className="surface-card overflow-hidden p-6 space-y-4">
+              <h2 className="font-display text-xl font-bold text-[#021227]">
+                CIE Ingestion Run History
+              </h2>
+              <div className="overflow-x-auto rounded-xl border border-[#E1E5E2]">
+                <table className="w-full text-left text-sm">
+                  <thead className="bg-[#FAF8F3] text-xs font-semibold uppercase text-[#667477]">
+                    <tr>
+                      <th scope="col" className="px-4 py-3">Started</th>
+                      <th scope="col" className="px-4 py-3">Trigger</th>
+                      <th scope="col" className="px-4 py-3">Status</th>
+                      <th scope="col" className="px-4 py-3">Collected</th>
+                      <th scope="col" className="px-4 py-3">Added</th>
+                      <th scope="col" className="px-4 py-3">Updated</th>
+                      <th scope="col" className="px-4 py-3">Rejected</th>
+                      <th scope="col" className="px-4 py-3">Trend Calc</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#E1E5E2]">
+                    {(cieStatus?.recent_runs || []).length === 0 ? (
+                      <tr>
+                        <td colSpan={8} className="px-4 py-6 text-center text-[#667477]">
+                          No CIE ingestion runs recorded yet.
+                        </td>
+                      </tr>
+                    ) : (
+                      (cieStatus?.recent_runs || []).map((run) => (
+                        <tr key={run.run_id}>
+                          <td className="px-4 py-3 text-xs tabular-nums">
+                            {formatIntelligenceTimestamp(run.started_at)}
+                          </td>
+                          <td className="px-4 py-3 text-xs">{run.trigger}</td>
+                          <td className="px-4 py-3">
+                            <StatusBadge
+                              variant={
+                                run.status === "completed"
+                                  ? "teal"
+                                  : run.status === "partial_success"
+                                  ? "warning"
+                                  : "danger"
+                              }
+                            >
+                              {run.status}
+                            </StatusBadge>
+                          </td>
+                          <td className="px-4 py-3 tabular-nums">{run.records_collected}</td>
+                          <td className="px-4 py-3 tabular-nums">{run.records_added}</td>
+                          <td className="px-4 py-3 tabular-nums">{run.records_updated}</td>
+                          <td className="px-4 py-3 tabular-nums">{run.records_rejected}</td>
+                          <td className="px-4 py-3 text-xs">{run.trend_calculation_status}</td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
           </TabsContent>
 
           {/* JOBS MANAGEMENT */}

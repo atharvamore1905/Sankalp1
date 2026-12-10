@@ -1,0 +1,845 @@
+"""
+Career Intelligence Engine (CIE) Orchestrator & Query Layer.
+
+Coordinates:
+- Distributed + in-process locking (idempotent, duplicate-run safe)
+- Multi-source collection with partial failure isolation
+- Normalization, validation, deduplication, and expiration sweeps
+- Trend scoring, historical snapshots, and cache invalidation
+- Freshness & stale-data detection
+- Distribution to Jigyasa, Drishtikon, Margadarshak, Samarthya, and Admin
+"""
+
+import asyncio
+import logging
+import os
+import time
+import uuid
+from datetime import datetime, timezone, timedelta
+from typing import Dict, Any, List, Optional
+
+import httpx
+
+from db import (
+    get_db,
+    cache,
+    fetch_jobs_from_db,
+    fetch_skills_from_db,
+    fetch_courses_from_db,
+)
+from models import utc_now
+from cie.normalization import (
+    validate_and_normalize_opportunity,
+    validate_and_normalize_learning_resource,
+    compute_expiration_status,
+    parse_verified_date,
+    normalize_skill_name,
+    SKILL_ONTOLOGY,
+)
+from cie.sources import get_registered_sources, BaseIntelligenceSource, SourceFetchResult
+from cie.scoring_engine import recalculate_trends_and_history
+
+logger = logging.getLogger("sankalp.cie.engine")
+
+_cie_local_lock = asyncio.Lock()
+LEASE_ID = "cie_ingestion_lease"
+DEFAULT_LEASE_SECONDS = 900  # 15 min safe recovery window
+
+
+async def _acquire_distributed_lease(db: Any, owner_id: str) -> bool:
+    if db is None:
+        return True
+    now = utc_now()
+    expires = now + timedelta(seconds=DEFAULT_LEASE_SECONDS)
+    try:
+        existing = await db.cie_locks.find_one({"lock_id": LEASE_ID})
+        if existing:
+            exp_dt = parse_verified_date(existing.get("expires_at"))
+            # Check if existing lock is still active and owned by someone else
+            if exp_dt and exp_dt > now and existing.get("owner_id") != owner_id:
+                return False
+        await db.cie_locks.update_one(
+            {"lock_id": LEASE_ID},
+            {
+                "$set": {
+                    "lock_id": LEASE_ID,
+                    "owner_id": owner_id,
+                    "acquired_at": now.isoformat(),
+                    "expires_at": expires.isoformat(),
+                }
+            },
+            upsert=True,
+        )
+        return True
+    except Exception as exc:
+        logger.warning(f"Lease check fallback ({type(exc).__name__})")
+        return True
+
+
+async def _release_distributed_lease(db: Any, owner_id: str) -> None:
+    if db is None:
+        return
+    try:
+        await db.cie_locks.delete_one({"lock_id": LEASE_ID, "owner_id": owner_id})
+    except Exception:
+        pass
+
+
+async def sync_source_registry(db: Any, sources: Optional[List[BaseIntelligenceSource]] = None) -> Dict[str, Dict[str, Any]]:
+    """Ensure all documented sources exist in intelligence_sources collection."""
+    srcs = sources or get_registered_sources()
+    existing_map: Dict[str, Dict[str, Any]] = {}
+    if db is not None:
+        existing_docs = await db.intelligence_sources.find({}, {"_id": 0}).to_list(100)
+        existing_map = {d["source_id"]: d for d in existing_docs if "source_id" in d}
+
+    result_map: Dict[str, Dict[str, Any]] = {}
+    now_iso = utc_now().isoformat()
+    for src in srcs:
+        m = src.metadata
+        prev = existing_map.get(m.source_id, {})
+        configured = src.is_configured()
+        status = prev.get("source_status") or ("pending" if configured else "unconfigured")
+        if not configured:
+            status = "unconfigured"
+
+        doc = {
+            "source_id": m.source_id,
+            "source_name": m.source_name,
+            "source_type": m.source_type,
+            "source_url": m.source_url,
+            "collection_method": m.collection_method,
+            "auth_required": m.auth_required,
+            "env_var_names": m.env_var_names,
+            "rate_limit_info": m.rate_limit_info,
+            "license_notes": m.license_notes,
+            "refresh_frequency": m.refresh_frequency,
+            "fields_available": m.fields_available,
+            "enabled": prev.get("enabled", True),
+            "source_status": status,
+            "last_successful_fetch": prev.get("last_successful_fetch"),
+            "last_attempted_fetch": prev.get("last_attempted_fetch"),
+            "reliability_score": prev.get("reliability_score", m.baseline_reliability),
+            "consecutive_failures": prev.get("consecutive_failures", 0),
+            "records_last_run": prev.get("records_last_run", 0),
+            "error_message": prev.get("error_message"),
+            "updated_at": now_iso,
+        }
+        result_map[m.source_id] = doc
+        if db is not None:
+            await db.intelligence_sources.update_one(
+                {"source_id": m.source_id},
+                {"$set": doc},
+                upsert=True,
+            )
+    return result_map
+
+
+async def run_career_intelligence_ingestion(
+    db: Any = None,
+    trigger: str = "manual",
+    actor: str = "system:cie",
+    source_filter: Optional[List[str]] = None,
+    sources_override: Optional[List[BaseIntelligenceSource]] = None,
+) -> Dict[str, Any]:
+    """
+    Execute an end-to-end idempotent CIE ingestion + trend scoring run.
+    Safe against concurrent runs, partial source failures, and malformed records.
+    """
+    database = db if db is not None else get_db()
+    if database is None:
+        return {
+            "run_id": str(uuid.uuid4()),
+            "status": "failed",
+            "errors": [{"scope": "database", "error": "Database connection unavailable"}],
+        }
+
+    if _cie_local_lock.locked():
+        return {
+            "run_id": str(uuid.uuid4()),
+            "status": "skipped",
+            "errors": [{"scope": "concurrency", "error": "An ingestion run is already in progress"}],
+        }
+
+    async with _cie_local_lock:
+        run_id = str(uuid.uuid4())
+        started_at = utc_now()
+        t0 = time.monotonic()
+
+        lease_ok = await _acquire_distributed_lease(database, run_id)
+        if not lease_ok:
+            return {
+                "run_id": run_id,
+                "status": "skipped",
+                "errors": [{"scope": "concurrency", "error": "Active ingestion lease held by another worker"}],
+            }
+
+        run_doc: Dict[str, Any] = {
+            "run_id": run_id,
+            "trigger": trigger,
+            "actor": actor,
+            "started_at": started_at.isoformat(),
+            "completed_at": None,
+            "status": "running",
+            "sources_attempted": [],
+            "records_collected": 0,
+            "records_added": 0,
+            "records_updated": 0,
+            "records_rejected": 0,
+            "rejected_samples": [],
+            "errors": [],
+            "trend_calculation_status": "pending",
+            "duration_ms": None,
+        }
+        try:
+            await database.ingestion_runs.insert_one(dict(run_doc))
+        except Exception as e:
+            logger.warning(f"Could not insert initial ingestion_run: {type(e).__name__}")
+
+        try:
+            all_sources = sources_override if sources_override is not None else get_registered_sources()
+            if source_filter:
+                allowed = set(source_filter)
+                all_sources = [s for s in all_sources if s.metadata.source_id in allowed]
+
+            source_docs = await sync_source_registry(database, all_sources)
+
+            # Bounded concurrent fetching across sources
+            sem = asyncio.Semaphore(4)
+
+            async def _fetch_one(src: BaseIntelligenceSource, client: httpx.AsyncClient) -> SourceFetchResult:
+                src_doc = source_docs.get(src.metadata.source_id, {})
+                if not src_doc.get("enabled", True):
+                    return SourceFetchResult(
+                        source_id=src.metadata.source_id,
+                        source_name=src.metadata.source_name,
+                        source_type=src.metadata.source_type,
+                        status="disabled",
+                        error_message="Source disabled by administrator",
+                    )
+                async with sem:
+                    try:
+                        return await asyncio.wait_for(src.collect(client), timeout=35.0)
+                    except Exception as exc:
+                        return SourceFetchResult(
+                            source_id=src.metadata.source_id,
+                            source_name=src.metadata.source_name,
+                            source_type=src.metadata.source_type,
+                            status="failed",
+                            error_message=f"Collection error ({type(exc).__name__})",
+                        )
+
+            async with httpx.AsyncClient() as http_client:
+                fetch_results: List[SourceFetchResult] = await asyncio.gather(
+                    *[_fetch_one(src, http_client) for src in all_sources]
+                )
+
+            records_collected = 0
+            records_added = 0
+            records_updated = 0
+            records_rejected = 0
+            rejected_samples: List[Dict[str, Any]] = []
+            errors: List[Dict[str, Any]] = []
+            all_skill_signals: List[Dict[str, Any]] = []
+
+            seen_opp_dedupe_keys = set()
+            source_reliability_map: Dict[str, float] = {}
+            source_name_map: Dict[str, str] = {}
+            sources_attempted: List[Dict[str, Any]] = []
+
+            now_iso = utc_now().isoformat()
+
+            # Load baseline metadata map for reliability updates
+            meta_by_id = {s.metadata.source_id: s.metadata for s in all_sources}
+
+            for res in fetch_results:
+                sid = res.source_id
+                sname = res.source_name
+                source_name_map[sid] = sname
+                prev_doc = source_docs.get(sid, {})
+                prev_rel = float(prev_doc.get("reliability_score", 0.9))
+                prev_fail = int(prev_doc.get("consecutive_failures", 0))
+                base_rel = meta_by_id[sid].baseline_reliability if sid in meta_by_id else 0.9
+
+                src_record_count = (
+                    len(res.opportunities)
+                    + len(res.skill_signals)
+                    + len(res.learning_resources)
+                    + len(res.emerging_signals)
+                )
+
+                if res.status == "unconfigured":
+                    source_reliability_map[sid] = prev_rel
+                    await database.intelligence_sources.update_one(
+                        {"source_id": sid},
+                        {"$set": {
+                            "source_status": "unconfigured",
+                            "error_message": res.error_message,
+                            "updated_at": now_iso,
+                        }},
+                    )
+                elif res.status == "disabled":
+                    source_reliability_map[sid] = prev_rel
+                    await database.intelligence_sources.update_one(
+                        {"source_id": sid},
+                        {"$set": {"source_status": "disabled", "updated_at": now_iso}},
+                    )
+                elif res.status == "failed":
+                    new_fail = prev_fail + 1
+                    new_rel = round(max(0.2, prev_rel - 0.15), 2)
+                    new_status = "failing" if new_fail >= 3 else "degraded"
+                    source_reliability_map[sid] = new_rel
+                    errors.append({"source_id": sid, "error": res.error_message or "Unknown error"})
+                    await database.intelligence_sources.update_one(
+                        {"source_id": sid},
+                        {"$set": {
+                            "source_status": new_status,
+                            "last_attempted_fetch": now_iso,
+                            "consecutive_failures": new_fail,
+                            "reliability_score": new_rel,
+                            "error_message": res.error_message,
+                            "updated_at": now_iso,
+                        }},
+                    )
+                else:
+                    # Success
+                    new_rel = round(min(base_rel, prev_rel + 0.05), 2)
+                    source_reliability_map[sid] = new_rel
+                    await database.intelligence_sources.update_one(
+                        {"source_id": sid},
+                        {"$set": {
+                            "source_status": "healthy",
+                            "last_attempted_fetch": now_iso,
+                            "last_successful_fetch": now_iso,
+                            "consecutive_failures": 0,
+                            "reliability_score": new_rel,
+                            "records_last_run": src_record_count,
+                            "error_message": None,
+                            "updated_at": now_iso,
+                        }},
+                    )
+
+                sources_attempted.append({
+                    "source_id": sid,
+                    "source_name": sname,
+                    "source_type": res.source_type,
+                    "status": res.status,
+                    "records": src_record_count,
+                    "latency_ms": res.latency_ms,
+                    "error": res.error_message,
+                })
+
+                # Process opportunities safely (isolated per record)
+                for raw_opp in res.opportunities:
+                    records_collected += 1
+                    try:
+                        norm_opp, rej_reason = validate_and_normalize_opportunity(raw_opp, sid, sname)
+                        if rej_reason or norm_opp is None:
+                            records_rejected += 1
+                            if len(rejected_samples) < 15:
+                                rejected_samples.append({
+                                    "source_id": sid,
+                                    "type": "opportunity",
+                                    "reason": rej_reason or "validation_failed",
+                                    "title": str(raw_opp.get("title", ""))[:80],
+                                })
+                            continue
+
+                        dkey = norm_opp["dedupe_key"]
+                        if dkey in seen_opp_dedupe_keys:
+                            # Cross-source duplicate within same run: skip without error
+                            continue
+                        seen_opp_dedupe_keys.add(dkey)
+
+                        existing_opp = await database.career_opportunities.find_one(
+                            {"$or": [{"opportunity_id": norm_opp["opportunity_id"]}, {"dedupe_key": dkey}]},
+                            {"_id": 0, "opportunity_id": 1},
+                        )
+                        if existing_opp:
+                            # Preserve original opportunity_id to keep URL/id stable
+                            norm_opp["opportunity_id"] = existing_opp["opportunity_id"]
+                            await database.career_opportunities.update_one(
+                                {"opportunity_id": existing_opp["opportunity_id"]},
+                                {"$set": norm_opp},
+                            )
+                            records_updated += 1
+                        else:
+                            await database.career_opportunities.insert_one(norm_opp)
+                            records_added += 1
+                    except Exception as rec_exc:
+                        records_rejected += 1
+                        if len(rejected_samples) < 15:
+                            rejected_samples.append({
+                                "source_id": sid,
+                                "type": "opportunity",
+                                "reason": f"exception:{type(rec_exc).__name__}",
+                            })
+
+                # Process learning resources safely
+                for raw_res in res.learning_resources:
+                    records_collected += 1
+                    try:
+                        norm_res, rej_reason = validate_and_normalize_learning_resource(raw_res, sid, sname)
+                        if rej_reason or norm_res is None:
+                            records_rejected += 1
+                            if len(rejected_samples) < 15:
+                                rejected_samples.append({
+                                    "source_id": sid,
+                                    "type": "learning_resource",
+                                    "reason": rej_reason or "validation_failed",
+                                    "title": str(raw_res.get("title", ""))[:80],
+                                })
+                            continue
+
+                        existing_res = await database.learning_resources.find_one(
+                            {"resource_id": norm_res["resource_id"]},
+                            {"_id": 0, "resource_id": 1},
+                        )
+                        if existing_res:
+                            await database.learning_resources.update_one(
+                                {"resource_id": norm_res["resource_id"]},
+                                {"$set": norm_res},
+                            )
+                            records_updated += 1
+                        else:
+                            await database.learning_resources.insert_one(norm_res)
+                            records_added += 1
+                    except Exception as rec_exc:
+                        records_rejected += 1
+                        if len(rejected_samples) < 15:
+                            rejected_samples.append({
+                                "source_id": sid,
+                                "type": "learning_resource",
+                                "reason": f"exception:{type(rec_exc).__name__}",
+                            })
+
+                # Process emerging signals safely
+                for raw_sig in res.emerging_signals:
+                    records_collected += 1
+                    try:
+                        sig_id = str(raw_sig.get("signal_id") or "")
+                        if not sig_id or not raw_sig.get("title"):
+                            records_rejected += 1
+                            continue
+                        existing_sig = await database.emerging_signals.find_one({"signal_id": sig_id}, {"_id": 0, "signal_id": 1})
+                        await database.emerging_signals.update_one(
+                            {"signal_id": sig_id},
+                            {"$set": raw_sig},
+                            upsert=True,
+                        )
+                        if existing_sig:
+                            records_updated += 1
+                        else:
+                            records_added += 1
+                    except Exception:
+                        records_rejected += 1
+
+                # Accumulate skill signals
+                if res.skill_signals:
+                    records_collected += len(res.skill_signals)
+                    all_skill_signals.extend(res.skill_signals)
+
+            # Expiration sweep across stored opportunities
+            stored_opps = await database.career_opportunities.find({}, {"_id": 0, "opportunity_id": 1, "published_at": 1, "expires_at": 1, "expiration_status": 1}).to_list(2000)
+            for sopp in stored_opps:
+                pub_dt = parse_verified_date(sopp.get("published_at"))
+                exp_dt = parse_verified_date(sopp.get("expires_at"))
+                if pub_dt:
+                    new_exp_status = compute_expiration_status(pub_dt, exp_dt)
+                    if new_exp_status != sopp.get("expiration_status"):
+                        await database.career_opportunities.update_one(
+                            {"opportunity_id": sopp["opportunity_id"]},
+                            {"$set": {"expiration_status": new_exp_status}},
+                        )
+
+            # Recalculate explainable trend scores & daily history snapshots
+            trend_summary = await recalculate_trends_and_history(
+                db=database,
+                skill_signals=all_skill_signals,
+                source_reliability_map=source_reliability_map,
+                source_name_map=source_name_map,
+            )
+
+            # Determine overall run status
+            succeeded = [s for s in sources_attempted if s["status"] == "success"]
+            failed = [s for s in sources_attempted if s["status"] == "failed"]
+            if succeeded and not failed:
+                overall_status = "completed"
+            elif succeeded and failed:
+                overall_status = "partial_success"
+            elif not succeeded and failed:
+                overall_status = "failed"
+            else:
+                overall_status = "completed"
+
+            completed_at = utc_now()
+            duration_ms = int((time.monotonic() - t0) * 1000)
+
+            run_update = {
+                "completed_at": completed_at.isoformat(),
+                "status": overall_status,
+                "sources_attempted": sources_attempted,
+                "records_collected": records_collected,
+                "records_added": records_added,
+                "records_updated": records_updated,
+                "records_rejected": records_rejected,
+                "rejected_samples": rejected_samples,
+                "errors": errors,
+                "trend_calculation_status": trend_summary.get("status", "completed"),
+                "trend_summary": trend_summary,
+                "duration_ms": duration_ms,
+            }
+            run_doc.update(run_update)
+
+            await database.ingestion_runs.update_one(
+                {"run_id": run_id},
+                {"$set": run_update},
+                upsert=True,
+            )
+
+            # Mirror summary into sync_runs for backwards-compatible admin history tab
+            try:
+                await database.sync_runs.update_one(
+                    {"run_id": run_id},
+                    {
+                        "$set": {
+                            "run_id": run_id,
+                            "source_id": "cie_pipeline",
+                            "source_name": f"Career Intelligence Engine ({len(succeeded)}/{len(sources_attempted)} sources)",
+                            "status": overall_status,
+                            "fetched_count": records_collected,
+                            "created_count": records_added,
+                            "updated_count": records_updated,
+                            "skipped_count": records_rejected,
+                            "flagged_review_count": 0,
+                            "error_message": errors[0]["error"] if errors else None,
+                            "started_at": started_at.isoformat(),
+                            "completed_at": completed_at.isoformat(),
+                        }
+                    },
+                    upsert=True,
+                )
+            except Exception:
+                pass
+
+            # Invalidate in-memory caches so fresh intelligence surfaces immediately
+            cache.invalidate()
+            logger.info(
+                f"CIE ingestion {run_id} ({overall_status}): "
+                f"collected={records_collected}, added={records_added}, updated={records_updated}, rejected={records_rejected}"
+            )
+            return run_doc
+
+        except Exception as exc:
+            logger.error(f"CIE ingestion run {run_id} failed: {type(exc).__name__}", exc_info=True)
+            fail_update = {
+                "completed_at": utc_now().isoformat(),
+                "status": "failed",
+                "errors": [{"scope": "pipeline", "error": f"Pipeline failed ({type(exc).__name__})"}],
+                "trend_calculation_status": "failed",
+                "duration_ms": int((time.monotonic() - t0) * 1000),
+            }
+            run_doc.update(fail_update)
+            try:
+                await database.ingestion_runs.update_one({"run_id": run_id}, {"$set": fail_update}, upsert=True)
+            except Exception:
+                pass
+            return run_doc
+        finally:
+            await _release_distributed_lease(database, run_id)
+
+
+def compute_freshness_metadata(
+    sources: List[Dict[str, Any]],
+    latest_runs: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    stale_hours = int(os.environ.get("CIE_STALE_HOURS", "24"))
+    now = utc_now()
+
+    last_success_run = next(
+        (r for r in latest_runs if r.get("status") in ("completed", "partial_success") and r.get("completed_at")),
+        None,
+    )
+    last_success_iso = last_success_run.get("completed_at") if last_success_run else None
+    if not last_success_iso:
+        # Check source-level timestamps
+        ts_list = [s.get("last_successful_fetch") for s in sources if s.get("last_successful_fetch")]
+        if ts_list:
+            last_success_iso = max(ts_list)
+
+    hours_since: Optional[float] = None
+    is_stale = True
+    stale_reason = "No live career intelligence ingestion run has completed yet."
+
+    if last_success_iso:
+        dt = parse_verified_date(last_success_iso)
+        if dt:
+            hours_since = round(max(0.0, (now - dt).total_seconds() / 3600.0), 1)
+            is_stale = hours_since > stale_hours
+            stale_reason = (
+                f"Market intelligence was last refreshed {hours_since} hours ago (threshold: {stale_hours}h)."
+                if is_stale
+                else None
+            )
+
+    healthy_count = len([s for s in sources if s.get("source_status") == "healthy"])
+    degraded_count = len([s for s in sources if s.get("source_status") in ("degraded", "failing")])
+    unconfigured_count = len([s for s in sources if s.get("source_status") == "unconfigured"])
+
+    return {
+        "is_stale": is_stale,
+        "stale_reason": stale_reason,
+        "stale_threshold_hours": stale_hours,
+        "last_successful_update": last_success_iso,
+        "hours_since_update": hours_since,
+        "sources_total": len(sources),
+        "sources_healthy": healthy_count,
+        "sources_degraded_or_failing": degraded_count,
+        "sources_unconfigured": unconfigured_count,
+    }
+
+
+async def get_intelligence_overview(db: Any = None) -> Dict[str, Any]:
+    database = db if db is not None else get_db()
+    if database is None:
+        return {
+            "available": False,
+            "freshness": compute_freshness_metadata([], []),
+            "summary": {
+                "trending_skills_count": 0,
+                "active_opportunities_count": 0,
+                "learning_resources_count": 0,
+                "emerging_roles_count": 0,
+                "highlights_count": 0,
+            },
+            "top_trending_skills": [],
+            "emerging_roles": [],
+            "recent_opportunities": [],
+            "highlights": [],
+        }
+
+    sources = await database.intelligence_sources.find({}, {"_id": 0}).to_list(100)
+    runs = await database.ingestion_runs.find({}, {"_id": 0}).sort("started_at", -1).limit(10).to_list(10)
+    trends = await database.skill_trends.find({}, {"_id": 0}).to_list(500)
+    opps = await database.career_opportunities.find({}, {"_id": 0}).sort("published_at", -1).to_list(500)
+    active_opps = [o for o in opps if o.get("expiration_status") != "expired"]
+    resources = await database.learning_resources.find({}, {"_id": 0}).to_list(500)
+    roles = await database.career_roles.find({}, {"_id": 0}).sort("opportunity_count", -1).to_list(100)
+    highlights = await database.emerging_signals.find({}, {"_id": 0}).sort("detected_at", -1).limit(12).to_list(12)
+
+    # Sort scored skills first, then insufficient_data
+    trends_sorted = sorted(
+        trends,
+        key=lambda t: (
+            1 if t.get("current_score") is not None else 0,
+            float(t.get("current_score") or 0),
+            float(t.get("confidence_score") or 0),
+        ),
+        reverse=True,
+    )
+
+    freshness = compute_freshness_metadata(sources, runs)
+
+    return {
+        "available": True,
+        "freshness": freshness,
+        "summary": {
+            "trending_skills_count": len([t for t in trends if t.get("current_score") is not None]),
+            "tracked_skills_total": len(trends),
+            "active_opportunities_count": len(active_opps),
+            "learning_resources_count": len(resources),
+            "emerging_roles_count": len(roles),
+            "highlights_count": len(highlights),
+        },
+        "top_trending_skills": trends_sorted[:12],
+        "emerging_roles": roles[:10],
+        "recent_opportunities": active_opps[:9],
+        "highlights": highlights[:8],
+    }
+
+
+async def get_skill_intelligence_detail(skill_identifier: str, db: Any = None) -> Optional[Dict[str, Any]]:
+    """
+    Resolve a skill by slug (e.g. 'python'), numeric catalog skill_id (e.g. '1'), or display name.
+    Returns unified overview, demand signals, related roles, complementary skills,
+    active opportunities, learning resources, trend history, and source attribution.
+    """
+    database = db if db is not None else get_db()
+
+    catalog_skills = await fetch_skills_from_db(include_unpublished=False)
+    catalog_jobs = await fetch_jobs_from_db(include_unpublished=False)
+    catalog_courses = await fetch_courses_from_db(include_unpublished=False)
+
+    catalog_skill = None
+    ident_clean = skill_identifier.strip()
+    if ident_clean.isdigit():
+        sid_int = int(ident_clean)
+        catalog_skill = next((s for s in catalog_skills if s.get("skill_id") == sid_int), None)
+
+    if catalog_skill:
+        slug, canon_name, canon_cat = normalize_skill_name(catalog_skill["skill_name"])
+    else:
+        slug, canon_name, canon_cat = normalize_skill_name(ident_clean)
+        # Check if catalog skill matches canonical name
+        catalog_skill = next(
+            (s for s in catalog_skills if normalize_skill_name(s.get("skill_name", ""))[0] == slug),
+            None,
+        )
+
+    trend_doc = None
+    career_skill_doc = None
+    matching_opps: List[Dict[str, Any]] = []
+    matching_resources: List[Dict[str, Any]] = []
+    history_points: List[Dict[str, Any]] = []
+    related_roles: List[Dict[str, Any]] = []
+
+    if database is not None:
+        trend_doc = await database.skill_trends.find_one({"skill_id": slug}, {"_id": 0})
+        career_skill_doc = await database.career_skills.find_one({"skill_id": slug}, {"_id": 0})
+        all_opps = await database.career_opportunities.find({}, {"_id": 0}).sort("published_at", -1).to_list(500)
+        matching_opps = [
+            o for o in all_opps
+            if o.get("expiration_status") != "expired"
+            and any(normalize_skill_name(rs)[0] == slug for rs in o.get("required_skills", []))
+        ][:12]
+
+        all_res = await database.learning_resources.find({}, {"_id": 0}).to_list(300)
+        matching_resources = [
+            r for r in all_res
+            if any(normalize_skill_name(sk)[0] == slug for sk in r.get("skills_covered", []))
+        ][:10]
+
+        history_points = await database.trend_history.find(
+            {"entity_type": "skill", "entity_id": slug},
+            {"_id": 0},
+        ).sort("measurement_date", 1).to_list(180)
+
+        all_roles = await database.career_roles.find({}, {"_id": 0}).sort("opportunity_count", -1).to_list(200)
+        related_roles = [
+            r for r in all_roles
+            if any(normalize_skill_name(sk)[0] == slug for sk in r.get("required_skills", []))
+        ][:10]
+
+    if not catalog_skill and not trend_doc and not career_skill_doc and slug not in SKILL_ONTOLOGY:
+        return None
+
+    # Merge catalog courses if live resources are few
+    for c in catalog_courses:
+        if len(matching_resources) >= 12:
+            break
+        if any(normalize_skill_name(sk)[0] == slug for sk in c.get("skills_covered", [])):
+            if c.get("link"):
+                matching_resources.append({
+                    "resource_id": f"catalog-course-{c.get('course_id')}",
+                    "title": c.get("course_name"),
+                    "provider": c.get("institution"),
+                    "skills_covered": c.get("skills_covered", []),
+                    "resource_type": c.get("type", "Course"),
+                    "duration": c.get("duration"),
+                    "original_url": c.get("link"),
+                    "cost_information": f"₹{int(c['fees']):,}" if c.get("fees") else None,
+                    "is_free": True if c.get("fees") == 0 else None,
+                    "source_id": "sankalp_catalog",
+                    "source_name": "Sankalp Verified Catalog",
+                    "last_verified": c.get("updated_at"),
+                })
+
+    # Merge catalog roles if live roles are sparse
+    seen_role_names = {r.get("role_name", "").lower() for r in related_roles}
+    for j in catalog_jobs:
+        if any(normalize_skill_name(sk)[0] == slug for sk in j.get("skills_required", [])):
+            jtitle = j.get("job_title", "")
+            if jtitle.lower() not in seen_role_names:
+                seen_role_names.add(jtitle.lower())
+                related_roles.append({
+                    "role_id": str(j.get("job_id")),
+                    "role_name": jtitle,
+                    "category": j.get("category"),
+                    "demand_level": j.get("demand_level", "Medium"),
+                    "required_skills": j.get("skills_required", []),
+                    "catalog_job_id": j.get("job_id"),
+                })
+
+    ont = SKILL_ONTOLOGY.get(slug, {})
+    complementary_skills = (
+        (career_skill_doc or {}).get("related_skills")
+        or ont.get("related")
+        or (catalog_skill or {}).get("tools_related")
+        or []
+    )
+
+    display_name = (
+        (trend_doc or {}).get("skill_name")
+        or (catalog_skill or {}).get("skill_name")
+        or canon_name
+    )
+
+    return {
+        "skill_id": (catalog_skill or {}).get("skill_id") or slug,
+        "slug": slug,
+        "skill_name": display_name,
+        "category": (trend_doc or {}).get("category") or (catalog_skill or {}).get("category") or canon_cat,
+        "difficulty_level": (catalog_skill or {}).get("difficulty_level"),
+        "avg_learning_duration": (catalog_skill or {}).get("avg_learning_duration"),
+        "certification_available": (catalog_skill or {}).get("certification_available"),
+        "description": (catalog_skill or {}).get("description") or (career_skill_doc or {}).get("description") or f"{display_name} is tracked across live employer job listings and developer ecosystem feeds.",
+        "complementary_skills": complementary_skills,
+        "tools_related": (catalog_skill or {}).get("tools_related", []),
+        "trend": trend_doc or {
+            "skill_id": slug,
+            "skill_name": display_name,
+            "current_score": None,
+            "previous_score": None,
+            "growth_rate": None,
+            "demand_signals": {"job_mentions": 0, "ecosystem_mentions": 0, "source_count": 0, "total_signals": 0},
+            "confidence_score": 0.0,
+            "confidence_level": "Insufficient evidence",
+            "trend_status": "Insufficient data",
+            "source_attribution": [],
+            "calculation_date": None,
+        },
+        "relevant_roles": [r.get("role_name") for r in related_roles],
+        "role_details": related_roles[:10],
+        "opportunities": matching_opps,
+        "learning_resources": matching_resources,
+        "source_links": (catalog_skill or {}).get("source_links", []),
+        "trend_history": history_points,
+        "last_updated": (trend_doc or {}).get("last_updated") or (career_skill_doc or {}).get("last_updated"),
+    }
+
+
+async def get_market_signal_lookup(db: Any = None) -> Dict[str, Any]:
+    """
+    Lightweight snapshot of live market skill trends and role counts
+    for Margadarshak and Samarthya without triggering external HTTP calls.
+    """
+    database = db if db is not None else get_db()
+    if database is None:
+        return {"available": False, "skills": {}, "roles": {}, "is_stale": True}
+
+    try:
+        trends = await database.skill_trends.find({}, {"_id": 0}).to_list(500)
+        roles = await database.career_roles.find({}, {"_id": 0}).to_list(300)
+        sources = await database.intelligence_sources.find({}, {"_id": 0}).to_list(50)
+        runs = await database.ingestion_runs.find({}, {"_id": 0}).sort("started_at", -1).limit(5).to_list(5)
+        freshness = compute_freshness_metadata(sources, runs)
+
+        skills_map = {}
+        for t in trends:
+            skills_map[t["skill_id"]] = t
+            skills_map[t["skill_name"].lower()] = t
+
+        roles_map = {}
+        for r in roles:
+            roles_map[r["role_name"].lower()] = r
+
+        return {
+            "available": len(trends) > 0 or len(roles) > 0,
+            "skills": skills_map,
+            "roles": roles_map,
+            "freshness": freshness,
+            "is_stale": freshness["is_stale"],
+        }
+    except Exception as exc:
+        logger.warning(f"Market signal lookup failed ({type(exc).__name__})")
+        return {"available": False, "skills": {}, "roles": {}, "is_stale": True}

@@ -709,6 +709,15 @@ const Margadarshak = () => {
         <TabsContent value="results" data-testid="results-content" className="mt-5">
           {recommendations ? (
             <div className="space-y-5">
+              {recommendations.market_intelligence_notice && (
+                <div
+                  role="status"
+                  className="rounded-xl border border-[#F2D59B] bg-[#FEF6E6]/85 px-4 py-3 text-xs font-medium text-[#7D490E]"
+                >
+                  {recommendations.market_intelligence_notice}
+                </div>
+              )}
+
               <div className="surface-card flex flex-wrap items-center justify-between gap-4 p-5">
                 <div>
                   <span className="text-xs font-semibold uppercase tracking-[0.12em] text-[#0D7377]">
@@ -718,68 +727,133 @@ const Margadarshak = () => {
                     Recommended Roles for Your Profile
                   </h2>
                 </div>
-                {recommendations.academic_score !== undefined && (
-                  <StatusBadge variant="teal" icon={Award}>
-                    Academic Eligibility Score: {recommendations.academic_score} / 10
+                <div className="flex flex-wrap items-center gap-2">
+                  <StatusBadge
+                    variant={recommendations.market_intelligence_available ? "teal" : "neutral"}
+                  >
+                    {recommendations.market_intelligence_available
+                      ? "Live CIE Market Evidence Active"
+                      : "Catalog Baseline Mode"}
                   </StatusBadge>
-                )}
+                  {recommendations.academic_score !== undefined && (
+                    <StatusBadge variant="teal" icon={Award}>
+                      Academic Eligibility Score: {recommendations.academic_score} / 10
+                    </StatusBadge>
+                  )}
+                </div>
               </div>
 
-              <div className="grid gap-5 md:grid-cols-3">
-                {recommendations.recommendations.map((rec, idx) => (
-                  <article
-                    key={idx}
-                    data-testid={`recommendation-${idx}`}
-                    className="surface-card flex flex-col justify-between p-6 border-t-4 border-t-[#0D7377]"
-                  >
-                    <div>
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="rounded-full bg-[#0D7377] px-3 py-1 text-xs font-bold text-white tabular-nums">
-                          {rec.match_percentage}% Match
-                        </span>
-                        <StatusBadge
-                          variant={rec.job.demand_level === "High" ? "teal" : "neutral"}
-                        >
-                          {rec.job.demand_level} Demand
-                        </StatusBadge>
-                      </div>
-
-                      <h3 className="mt-4 font-display text-xl font-bold text-[#021227]">
-                        {rec.job.job_title}
-                      </h3>
-                      <p className="mt-1 text-xs font-medium text-[#667477]">
-                        {rec.job.category}
-                      </p>
-
-                      <div className="mt-4 flex items-center justify-between rounded-xl bg-[#FAF8F3] px-3.5 py-2.5 text-sm">
-                        <span className="text-[#667477]">Avg. Salary</span>
-                        <span className="font-bold text-[#021227] tabular-nums">
-                          ₹{(rec.job.avg_salary / 100000).toFixed(1)}L / yr
-                        </span>
-                      </div>
-
-                      <div className="mt-4 flex flex-wrap gap-1.5">
-                        {rec.job.skills_required?.slice(0, 4).map((skill, sidx) => (
-                          <StatusBadge key={sidx} variant="neutral">
-                            {skill}
+              <div className="grid gap-5 lg:grid-cols-3">
+                {recommendations.recommendations.map((rec, idx) => {
+                  const exp = rec.explanation || {};
+                  const mkt = rec.market_demand || {};
+                  return (
+                    <article
+                      key={idx}
+                      data-testid={`recommendation-${idx}`}
+                      className="surface-card flex flex-col justify-between p-6 border-t-4 border-t-[#0D7377]"
+                    >
+                      <div className="space-y-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="rounded-full bg-[#0D7377] px-3 py-1 text-xs font-bold text-white tabular-nums">
+                            {rec.match_percentage}% Personal Fit
+                          </span>
+                          <StatusBadge
+                            variant={rec.job.demand_level === "High" ? "teal" : "neutral"}
+                          >
+                            {rec.job.demand_level} Demand
                           </StatusBadge>
-                        ))}
-                      </div>
-                    </div>
+                        </div>
 
-                    <div className="mt-5 pt-3 border-t border-[#E1E5E2]">
-                      <Button
-                        type="button"
-                        variant="outline"
-                        onClick={() => handleRoadmap(rec.job.job_title)}
-                        className="w-full border-[#021227] bg-white text-[#021227] hover:border-[#0D7377] hover:bg-[#DCE9E6]/50 hover:text-[#0D7377]"
-                      >
-                        <span>Build Roadmap for Role</span>
-                        <ArrowRight className="h-4 w-4" aria-hidden="true" />
-                      </Button>
-                    </div>
-                  </article>
-                ))}
+                        <div>
+                          <h3 className="font-display text-xl font-bold text-[#021227]">
+                            {rec.job.job_title}
+                          </h3>
+                          <p className="mt-0.5 text-xs font-medium text-[#667477]">
+                            {rec.job.category}
+                          </p>
+                        </div>
+
+                        <div className="flex items-center justify-between rounded-xl bg-[#FAF8F3] px-3.5 py-2.5 text-sm">
+                          <span className="text-[#667477]">Avg. Salary</span>
+                          <span className="font-bold text-[#021227] tabular-nums">
+                            ₹{(rec.job.avg_salary / 100000).toFixed(1)}L / yr
+                          </span>
+                        </div>
+
+                        {exp.why_relevant && (
+                          <div className="rounded-xl border border-[#E1E5E2] bg-[#FAF8F3] p-3 text-xs leading-relaxed text-[#2E3B3F]">
+                            <p className="font-semibold text-[#021227] mb-1">Why Relevant</p>
+                            <p>{exp.why_relevant}</p>
+                          </div>
+                        )}
+
+                        {mkt.supporting_evidence && (
+                          <div className="rounded-xl border border-[#B7D3CE] bg-[#DCE9E6]/40 p-3 text-xs text-[#021227]">
+                            <p className="font-semibold text-[#0D7377] mb-1">
+                              Market Evidence
+                              {mkt.avg_skill_demand_score ? ` (Avg Skill Score ${mkt.avg_skill_demand_score}/100)` : ""}
+                            </p>
+                            <p className="text-[#2E3B3F]">{mkt.supporting_evidence}</p>
+                          </div>
+                        )}
+
+                        <div className="space-y-2 text-xs">
+                          {exp.possessed_skills?.length > 0 && (
+                            <div>
+                              <span className="font-semibold text-[#0D7377]">
+                                Skills You Possess:{" "}
+                              </span>
+                              <span className="text-[#2E3B3F]">
+                                {exp.possessed_skills.join(", ")}
+                              </span>
+                            </div>
+                          )}
+                          {exp.missing_skills?.length > 0 && (
+                            <div>
+                              <span className="font-semibold text-[#9A5B13]">
+                                Skills to Build:{" "}
+                              </span>
+                              <span className="text-[#2E3B3F]">
+                                {exp.missing_skills.join(", ")}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+
+                        {exp.suggested_learning_sequence?.length > 0 && (
+                          <div className="border-t border-[#E1E5E2] pt-3">
+                            <p className="text-[11px] font-semibold uppercase tracking-wider text-[#667477] mb-1.5">
+                              Suggested Learning Sequence
+                            </p>
+                            <ol className="space-y-1 text-xs text-[#2E3B3F]">
+                              {exp.suggested_learning_sequence.slice(0, 3).map((st) => (
+                                <li key={st.step}>
+                                  <strong className="text-[#021227]">
+                                    {st.step}. {st.skill}
+                                  </strong>
+                                  {st.recommended_course ? ` — ${st.recommended_course}` : ""}
+                                </li>
+                              ))}
+                            </ol>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="mt-5 pt-3 border-t border-[#E1E5E2]">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          onClick={() => handleRoadmap(rec.job.job_title)}
+                          className="w-full border-[#021227] bg-white text-[#021227] hover:border-[#0D7377] hover:bg-[#DCE9E6]/50 hover:text-[#0D7377]"
+                        >
+                          <span>Build Roadmap for Role</span>
+                          <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                        </Button>
+                      </div>
+                    </article>
+                  );
+                })}
               </div>
             </div>
           ) : (

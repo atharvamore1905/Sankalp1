@@ -97,6 +97,24 @@ const Samarthya = () => {
     setSelectedSkills((prev) => prev.filter((s) => s !== skill));
   };
 
+  const handleTrackGapInUnnati = async (match) => {
+    if (!user || !match?.missing_skills?.length) return;
+    const topGaps = (match.suggested_improvement_sequence || match.missing_skills).slice(0, 3);
+    try {
+      await axios.post(
+        `${API}/unnati/${user.id}/add-goal`,
+        {
+          title: `Close ${match.job.job_title} Skill Gaps: ${topGaps.join(", ")}`,
+          description: `Priority skill-gap goal from Samarthya (${match.match_percentage}% current compatibility). Focus sequence: ${topGaps.join(" -> ")}.`,
+        },
+        { withCredentials: true }
+      );
+      toast.success(`Added "${match.job.job_title}" gap milestone to Unnati!`);
+    } catch (error) {
+      toast.error(formatApiError(error, "Could not add milestone to Unnati."));
+    }
+  };
+
   const handleMatch = async () => {
     if (selectedSkills.length === 0) return;
 
@@ -351,14 +369,24 @@ const Samarthya = () => {
                     </div>
 
                     {/* Visual Match Bar */}
-                    <div className="space-y-1">
+                    <div className="space-y-1.5">
                       <Progress value={pct} className="h-2" />
-                      <div className="flex items-center justify-between text-xs text-[#667477]">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#667477]">
                         <span>
                           Avg. Salary:{" "}
                           <strong className="text-[#021227] tabular-nums">
                             ₹{(match.job.avg_salary / 100000).toFixed(1)}L / yr
                           </strong>
+                          {match.supporting_role_requirements?.formula && (
+                            <span className="ml-2 text-[#667477]">
+                              • {match.supporting_role_requirements.formula}
+                            </span>
+                          )}
+                          {match.supporting_role_requirements?.live_matching_opportunities > 0 && (
+                            <span className="ml-2 font-medium text-[#0D7377]">
+                              • {match.supporting_role_requirements.live_matching_opportunities} live listings
+                            </span>
+                          )}
                         </span>
                         <button
                           type="button"
@@ -393,22 +421,35 @@ const Samarthya = () => {
                           <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
                           <span>
                             {match.missing_skills.length > 0
-                              ? `Missing Skills (${match.skill_gap_count})`
+                              ? `Priority Gaps (${match.skill_gap_count})`
                               : "All Required Skills Met"}
                           </span>
                         </h4>
                         {match.missing_skills.length > 0 ? (
                           <>
                             <div className="mt-2.5 flex flex-wrap gap-1.5">
-                              {match.missing_skills.map((skill, sidx) => (
+                              {(match.priority_gaps?.length ? match.priority_gaps : match.missing_skills.map((s) => ({ skill: s }))).map((gap, sidx) => (
                                 <StatusBadge key={sidx} variant="warning">
-                                  {skill}
+                                  {gap.skill}
+                                  {gap.market_score ? ` (${gap.market_score}/100)` : ""}
                                 </StatusBadge>
                               ))}
                             </div>
-                            <p className="mt-2 text-xs text-[#7D490E]">
-                              Learn these skills to improve your role readiness.
-                            </p>
+                            {match.suggested_improvement_sequence?.length > 0 && (
+                              <p className="mt-2 text-xs text-[#7D490E]">
+                                Suggested order: {match.suggested_improvement_sequence.join(" → ")}
+                              </p>
+                            )}
+                            {user && (
+                              <button
+                                type="button"
+                                onClick={() => handleTrackGapInUnnati(match)}
+                                className="mt-2.5 inline-flex items-center gap-1 text-xs font-semibold text-[#0D7377] hover:underline"
+                              >
+                                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>Add Gap Goal to Unnati</span>
+                              </button>
+                            )}
                           </>
                         ) : (
                           <p className="mt-2 text-xs text-[#0D7377]">

@@ -137,6 +137,44 @@ async def init_db_indexes(database: AsyncIOMotorDatabase):
         await database.audit_logs.create_index("timestamp")
         await database.audit_logs.create_index([("collection_name", 1), ("entity_id", 1)])
 
+        # Career Intelligence Engine (CIE) indexes
+        await database.intelligence_sources.create_index("source_id", unique=True)
+        await database.intelligence_sources.create_index("source_status")
+
+        await database.career_skills.create_index("skill_id", unique=True)
+        await database.career_skills.create_index("normalized_name")
+        await database.career_skills.create_index("category")
+
+        await database.career_roles.create_index("role_id", unique=True)
+        await database.career_roles.create_index("normalized_name")
+        await database.career_roles.create_index("industry")
+
+        await database.skill_trends.create_index("skill_id", unique=True)
+        await database.skill_trends.create_index([("current_score", -1), ("confidence_score", -1)])
+        await database.skill_trends.create_index("trend_status")
+
+        await database.career_opportunities.create_index("opportunity_id", unique=True)
+        await database.career_opportunities.create_index("dedupe_key")
+        await database.career_opportunities.create_index([("expiration_status", 1), ("published_at", -1)])
+        await database.career_opportunities.create_index("required_skills")
+        await database.career_opportunities.create_index("industry")
+
+        await database.learning_resources.create_index("resource_id", unique=True)
+        await database.learning_resources.create_index("skills_covered")
+        await database.learning_resources.create_index("source_id")
+
+        await database.trend_history.create_index(
+            [("entity_type", 1), ("entity_id", 1), ("measurement_date", 1)],
+            unique=True
+        )
+        await database.trend_history.create_index([("measurement_date", -1)])
+
+        await database.emerging_signals.create_index("signal_id", unique=True)
+        await database.emerging_signals.create_index([("detected_at", -1)])
+
+        await database.ingestion_runs.create_index("run_id", unique=True)
+        await database.ingestion_runs.create_index([("started_at", -1)])
+
         logger.info("Successfully initialized MongoDB indexes.")
     except Exception as e:
         logger.warning(f"Could not create database indexes (non-fatal): {type(e).__name__}")
@@ -262,3 +300,173 @@ async def fetch_interest_mappings_from_db() -> Dict[str, List[str]]:
     # Fallback to seed JSON
     mappings = load_seed_json("data_interest_matrix.json")
     return mappings if isinstance(mappings, dict) else {}
+
+
+# ----------------- Career Intelligence Engine (CIE) Query Helpers -----------------
+
+async def fetch_intelligence_sources_from_db(database: Optional[AsyncIOMotorDatabase] = None) -> List[Dict[str, Any]]:
+    db = database if database is not None else get_db()
+    if db is None:
+        return []
+    cached = cache.get("cie_sources")
+    if cached is not None and database is None:
+        return cached
+    try:
+        docs = await db.intelligence_sources.find({}, {"_id": 0}).sort("source_id", 1).to_list(100)
+        if database is None and docs:
+            cache.set("cie_sources", docs, 120)
+        return docs
+    except Exception as e:
+        logger.warning(f"Error fetching intelligence_sources: {type(e).__name__}")
+        return []
+
+
+async def fetch_skill_trends_from_db(database: Optional[AsyncIOMotorDatabase] = None) -> List[Dict[str, Any]]:
+    db = database if database is not None else get_db()
+    if db is None:
+        return []
+    cached = cache.get("cie_skill_trends")
+    if cached is not None and database is None:
+        return cached
+    try:
+        docs = await db.skill_trends.find({}, {"_id": 0}).sort("current_score", -1).to_list(500)
+        if database is None and docs:
+            cache.set("cie_skill_trends", docs, 180)
+        return docs
+    except Exception as e:
+        logger.warning(f"Error fetching skill_trends: {type(e).__name__}")
+        return []
+
+
+async def fetch_career_skills_from_db(database: Optional[AsyncIOMotorDatabase] = None) -> List[Dict[str, Any]]:
+    db = database if database is not None else get_db()
+    if db is None:
+        return []
+    cached = cache.get("cie_career_skills")
+    if cached is not None and database is None:
+        return cached
+    try:
+        docs = await db.career_skills.find({}, {"_id": 0}).sort("skill_name", 1).to_list(500)
+        if database is None and docs:
+            cache.set("cie_career_skills", docs, 180)
+        return docs
+    except Exception as e:
+        logger.warning(f"Error fetching career_skills: {type(e).__name__}")
+        return []
+
+
+async def fetch_career_roles_from_db(database: Optional[AsyncIOMotorDatabase] = None) -> List[Dict[str, Any]]:
+    db = database if database is not None else get_db()
+    if db is None:
+        return []
+    cached = cache.get("cie_career_roles")
+    if cached is not None and database is None:
+        return cached
+    try:
+        docs = await db.career_roles.find({}, {"_id": 0}).sort("opportunity_count", -1).to_list(300)
+        if database is None and docs:
+            cache.set("cie_career_roles", docs, 180)
+        return docs
+    except Exception as e:
+        logger.warning(f"Error fetching career_roles: {type(e).__name__}")
+        return []
+
+
+async def fetch_career_opportunities_from_db(
+    database: Optional[AsyncIOMotorDatabase] = None,
+    include_expired: bool = False,
+    limit: int = 500
+) -> List[Dict[str, Any]]:
+    db = database if database is not None else get_db()
+    if db is None:
+        return []
+    cache_key = "cie_opportunities_all" if include_expired else "cie_opportunities_active"
+    cached = cache.get(cache_key)
+    if cached is not None and database is None:
+        return cached[:limit]
+    try:
+        query = {} if include_expired else {"expiration_status": {"$ne": "expired"}}
+        docs = await db.career_opportunities.find(query, {"_id": 0}).sort("published_at", -1).to_list(limit)
+        if database is None and docs:
+            cache.set(cache_key, docs, 180)
+        return docs
+    except Exception as e:
+        logger.warning(f"Error fetching career_opportunities: {type(e).__name__}")
+        return []
+
+
+async def fetch_learning_resources_from_db(
+    database: Optional[AsyncIOMotorDatabase] = None,
+    limit: int = 500
+) -> List[Dict[str, Any]]:
+    db = database if database is not None else get_db()
+    if db is None:
+        return []
+    cached = cache.get("cie_learning_resources")
+    if cached is not None and database is None:
+        return cached[:limit]
+    try:
+        docs = await db.learning_resources.find({}, {"_id": 0}).sort("last_verified", -1).to_list(limit)
+        if database is None and docs:
+            cache.set("cie_learning_resources", docs, 300)
+        return docs
+    except Exception as e:
+        logger.warning(f"Error fetching learning_resources: {type(e).__name__}")
+        return []
+
+
+async def fetch_trend_history_from_db(
+    database: Optional[AsyncIOMotorDatabase] = None,
+    entity_type: Optional[str] = None,
+    entity_id: Optional[str] = None,
+    days: int = 90
+) -> List[Dict[str, Any]]:
+    db = database if database is not None else get_db()
+    if db is None:
+        return []
+    try:
+        query: Dict[str, Any] = {}
+        if entity_type:
+            query["entity_type"] = entity_type
+        if entity_id:
+            query["entity_id"] = entity_id
+        docs = await db.trend_history.find(query, {"_id": 0}).sort("measurement_date", 1).to_list(2000)
+        return docs
+    except Exception as e:
+        logger.warning(f"Error fetching trend_history: {type(e).__name__}")
+        return []
+
+
+async def fetch_emerging_signals_from_db(
+    database: Optional[AsyncIOMotorDatabase] = None,
+    limit: int = 50
+) -> List[Dict[str, Any]]:
+    db = database if database is not None else get_db()
+    if db is None:
+        return []
+    cached = cache.get("cie_emerging_signals")
+    if cached is not None and database is None:
+        return cached[:limit]
+    try:
+        docs = await db.emerging_signals.find({}, {"_id": 0}).sort("detected_at", -1).to_list(limit)
+        if database is None and docs:
+            cache.set("cie_emerging_signals", docs, 180)
+        return docs
+    except Exception as e:
+        logger.warning(f"Error fetching emerging_signals: {type(e).__name__}")
+        return []
+
+
+async def fetch_ingestion_runs_from_db(
+    database: Optional[AsyncIOMotorDatabase] = None,
+    limit: int = 20
+) -> List[Dict[str, Any]]:
+    db = database if database is not None else get_db()
+    if db is None:
+        return []
+    try:
+        docs = await db.ingestion_runs.find({}, {"_id": 0}).sort("started_at", -1).to_list(limit)
+        return docs
+    except Exception as e:
+        logger.warning(f"Error fetching ingestion_runs: {type(e).__name__}")
+        return []
