@@ -601,31 +601,36 @@ def compute_freshness_metadata(
 
 async def get_intelligence_overview(db: Any = None) -> Dict[str, Any]:
     database = db if db is not None else get_db()
+    empty_resp = {
+        "available": False,
+        "freshness": compute_freshness_metadata([], []),
+        "summary": {
+            "trending_skills_count": 0,
+            "active_opportunities_count": 0,
+            "learning_resources_count": 0,
+            "emerging_roles_count": 0,
+            "highlights_count": 0,
+        },
+        "top_trending_skills": [],
+        "emerging_roles": [],
+        "recent_opportunities": [],
+        "highlights": [],
+    }
     if database is None:
-        return {
-            "available": False,
-            "freshness": compute_freshness_metadata([], []),
-            "summary": {
-                "trending_skills_count": 0,
-                "active_opportunities_count": 0,
-                "learning_resources_count": 0,
-                "emerging_roles_count": 0,
-                "highlights_count": 0,
-            },
-            "top_trending_skills": [],
-            "emerging_roles": [],
-            "recent_opportunities": [],
-            "highlights": [],
-        }
+        return empty_resp
 
-    sources = await database.intelligence_sources.find({}, {"_id": 0}).to_list(100)
-    runs = await database.ingestion_runs.find({}, {"_id": 0}).sort("started_at", -1).limit(10).to_list(10)
-    trends = await database.skill_trends.find({}, {"_id": 0}).to_list(500)
-    opps = await database.career_opportunities.find({}, {"_id": 0}).sort("published_at", -1).to_list(500)
-    active_opps = [o for o in opps if o.get("expiration_status") != "expired"]
-    resources = await database.learning_resources.find({}, {"_id": 0}).to_list(500)
-    roles = await database.career_roles.find({}, {"_id": 0}).sort("opportunity_count", -1).to_list(100)
-    highlights = await database.emerging_signals.find({}, {"_id": 0}).sort("detected_at", -1).limit(12).to_list(12)
+    try:
+        sources = await database.intelligence_sources.find({}, {"_id": 0}).to_list(100)
+        runs = await database.ingestion_runs.find({}, {"_id": 0}).sort("started_at", -1).limit(10).to_list(10)
+        trends = await database.skill_trends.find({}, {"_id": 0}).to_list(500)
+        opps = await database.career_opportunities.find({}, {"_id": 0}).sort("published_at", -1).to_list(500)
+        active_opps = [o for o in opps if o.get("expiration_status") != "expired"]
+        resources = await database.learning_resources.find({}, {"_id": 0}).to_list(500)
+        roles = await database.career_roles.find({}, {"_id": 0}).sort("opportunity_count", -1).to_list(100)
+        highlights = await database.emerging_signals.find({}, {"_id": 0}).sort("detected_at", -1).limit(12).to_list(12)
+    except Exception as exc:
+        logger.warning(f"Overview DB fallback triggered ({type(exc).__name__})")
+        return empty_resp
 
     # Sort scored skills first, then insufficient_data
     trends_sorted = sorted(
@@ -694,31 +699,34 @@ async def get_skill_intelligence_detail(skill_identifier: str, db: Any = None) -
     related_roles: List[Dict[str, Any]] = []
 
     if database is not None:
-        trend_doc = await database.skill_trends.find_one({"skill_id": slug}, {"_id": 0})
-        career_skill_doc = await database.career_skills.find_one({"skill_id": slug}, {"_id": 0})
-        all_opps = await database.career_opportunities.find({}, {"_id": 0}).sort("published_at", -1).to_list(500)
-        matching_opps = [
-            o for o in all_opps
-            if o.get("expiration_status") != "expired"
-            and any(normalize_skill_name(rs)[0] == slug for rs in o.get("required_skills", []))
-        ][:12]
+        try:
+            trend_doc = await database.skill_trends.find_one({"skill_id": slug}, {"_id": 0})
+            career_skill_doc = await database.career_skills.find_one({"skill_id": slug}, {"_id": 0})
+            all_opps = await database.career_opportunities.find({}, {"_id": 0}).sort("published_at", -1).to_list(500)
+            matching_opps = [
+                o for o in all_opps
+                if o.get("expiration_status") != "expired"
+                and any(normalize_skill_name(rs)[0] == slug for rs in o.get("required_skills", []))
+            ][:12]
 
-        all_res = await database.learning_resources.find({}, {"_id": 0}).to_list(300)
-        matching_resources = [
-            r for r in all_res
-            if any(normalize_skill_name(sk)[0] == slug for sk in r.get("skills_covered", []))
-        ][:10]
+            all_res = await database.learning_resources.find({}, {"_id": 0}).to_list(300)
+            matching_resources = [
+                r for r in all_res
+                if any(normalize_skill_name(sk)[0] == slug for sk in r.get("skills_covered", []))
+            ][:10]
 
-        history_points = await database.trend_history.find(
-            {"entity_type": "skill", "entity_id": slug},
-            {"_id": 0},
-        ).sort("measurement_date", 1).to_list(180)
+            history_points = await database.trend_history.find(
+                {"entity_type": "skill", "entity_id": slug},
+                {"_id": 0},
+            ).sort("measurement_date", 1).to_list(180)
 
-        all_roles = await database.career_roles.find({}, {"_id": 0}).sort("opportunity_count", -1).to_list(200)
-        related_roles = [
-            r for r in all_roles
-            if any(normalize_skill_name(sk)[0] == slug for sk in r.get("required_skills", []))
-        ][:10]
+            all_roles = await database.career_roles.find({}, {"_id": 0}).sort("opportunity_count", -1).to_list(200)
+            related_roles = [
+                r for r in all_roles
+                if any(normalize_skill_name(sk)[0] == slug for sk in r.get("required_skills", []))
+            ][:10]
+        except Exception as exc:
+            logger.warning(f"Skill detail DB fallback triggered ({type(exc).__name__})")
 
     if not catalog_skill and not trend_doc and not career_skill_doc and slug not in SKILL_ONTOLOGY:
         return None

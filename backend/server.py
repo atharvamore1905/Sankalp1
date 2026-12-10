@@ -2559,9 +2559,13 @@ async def intelligence_trending_skills(
     if db is None or getattr(db, "skill_trends", None) is None:
         return {"items": [], "total": 0, "page": page, "limit": limit, "total_pages": 0}
 
-    trends = await db.skill_trends.find({}, {"_id": 0}).to_list(500)
-    sources = await db.intelligence_sources.find({}, {"_id": 0}).to_list(50) if getattr(db, "intelligence_sources", None) is not None else []
-    runs = await db.ingestion_runs.find({}, {"_id": 0}).sort("started_at", -1).limit(5).to_list(5) if getattr(db, "ingestion_runs", None) is not None else []
+    try:
+        trends = await db.skill_trends.find({}, {"_id": 0}).to_list(500)
+        sources = await db.intelligence_sources.find({}, {"_id": 0}).to_list(50) if getattr(db, "intelligence_sources", None) is not None else []
+        runs = await db.ingestion_runs.find({}, {"_id": 0}).sort("started_at", -1).limit(5).to_list(5) if getattr(db, "ingestion_runs", None) is not None else []
+    except Exception as exc:
+        logger.warning(f"Trending skills DB fallback: {type(exc).__name__}")
+        return {"items": [], "total": 0, "page": page, "limit": limit, "total_pages": 0, "freshness": compute_freshness_metadata([], [])}
 
     filtered = trends
     if not include_insufficient:
@@ -2620,7 +2624,11 @@ async def intelligence_roles(
     if db is None or getattr(db, "career_roles", None) is None:
         return {"items": [], "total": 0, "page": page, "limit": limit, "total_pages": 0}
 
-    roles = await db.career_roles.find({}, {"_id": 0}).sort("opportunity_count", -1).to_list(300)
+    try:
+        roles = await db.career_roles.find({}, {"_id": 0}).sort("opportunity_count", -1).to_list(300)
+    except Exception as exc:
+        logger.warning(f"Intelligence roles DB fallback: {type(exc).__name__}")
+        return {"items": [], "total": 0, "page": page, "limit": limit, "total_pages": 0}
     filtered = roles
     if industry and industry.lower() != "all":
         filtered = [r for r in filtered if industry.lower() in r.get("industry", "").lower()]
@@ -2663,7 +2671,11 @@ async def intelligence_opportunities(
     if db is None or getattr(db, "career_opportunities", None) is None:
         return {"items": [], "total": 0, "page": page, "limit": limit, "total_pages": 0}
 
-    all_opps = await db.career_opportunities.find({}, {"_id": 0}).sort("published_at", -1).to_list(1000)
+    try:
+        all_opps = await db.career_opportunities.find({}, {"_id": 0}).sort("published_at", -1).to_list(1000)
+    except Exception as exc:
+        logger.warning(f"Opportunities DB fallback: {type(exc).__name__}")
+        return {"items": [], "total": 0, "page": page, "limit": limit, "total_pages": 0}
     # Filter expired listings & unverified URLs
     filtered = [o for o in all_opps if o.get("expiration_status") != "expired" and o.get("original_url") and o.get("source_id")]
 
@@ -2724,7 +2736,11 @@ async def intelligence_resources(
     if db is None or getattr(db, "learning_resources", None) is None:
         return {"items": [], "total": 0, "page": page, "limit": limit, "total_pages": 0}
 
-    resources = await db.learning_resources.find({}, {"_id": 0}).sort("last_verified", -1).to_list(500)
+    try:
+        resources = await db.learning_resources.find({}, {"_id": 0}).sort("last_verified", -1).to_list(500)
+    except Exception as exc:
+        logger.warning(f"Resources DB fallback: {type(exc).__name__}")
+        return {"items": [], "total": 0, "page": page, "limit": limit, "total_pages": 0}
     filtered = [r for r in resources if r.get("original_url") and r.get("source_id")]
 
     if skill:
@@ -2775,7 +2791,11 @@ async def intelligence_trends_history(
         query["entity_id"] = entity_id.strip().lower()
 
     cutoff = (utc_now() - timedelta(days=days)).strftime("%Y-%m-%d")
-    raw = await db.trend_history.find(query, {"_id": 0}).sort("measurement_date", 1).to_list(2000)
+    try:
+        raw = await db.trend_history.find(query, {"_id": 0}).sort("measurement_date", 1).to_list(2000)
+    except Exception as exc:
+        logger.warning(f"Trend history DB fallback: {type(exc).__name__}")
+        return {"records": [], "distinct_dates": [], "has_sufficient_history": False}
     records = [r for r in raw if r.get("measurement_date", "") >= cutoff]
     dates = sorted({r["measurement_date"] for r in records if r.get("measurement_date")})
     return {
@@ -2792,8 +2812,12 @@ async def intelligence_sources_status(request: Request):
     if db is None or getattr(db, "intelligence_sources", None) is None:
         return {"sources": [], "freshness": compute_freshness_metadata([], [])}
 
-    sources = await db.intelligence_sources.find({}, {"_id": 0}).sort("source_id", 1).to_list(100)
-    runs = await db.ingestion_runs.find({}, {"_id": 0}).sort("started_at", -1).limit(5).to_list(5) if getattr(db, "ingestion_runs", None) is not None else []
+    try:
+        sources = await db.intelligence_sources.find({}, {"_id": 0}).sort("source_id", 1).to_list(100)
+        runs = await db.ingestion_runs.find({}, {"_id": 0}).sort("started_at", -1).limit(5).to_list(5) if getattr(db, "ingestion_runs", None) is not None else []
+    except Exception as exc:
+        logger.warning(f"Sources status DB fallback: {type(exc).__name__}")
+        return {"sources": [], "freshness": compute_freshness_metadata([], [])}
     sanitized = [
         {
             "source_id": s.get("source_id"),
@@ -2821,8 +2845,12 @@ async def intelligence_health(request: Request):
     if db is None or getattr(db, "intelligence_sources", None) is None:
         return {"status": "unavailable", "freshness": compute_freshness_metadata([], [])}
 
-    sources = await db.intelligence_sources.find({}, {"_id": 0}).to_list(100)
-    runs = await db.ingestion_runs.find({}, {"_id": 0}).sort("started_at", -1).limit(5).to_list(5) if getattr(db, "ingestion_runs", None) is not None else []
+    try:
+        sources = await db.intelligence_sources.find({}, {"_id": 0}).to_list(100)
+        runs = await db.ingestion_runs.find({}, {"_id": 0}).sort("started_at", -1).limit(5).to_list(5) if getattr(db, "ingestion_runs", None) is not None else []
+    except Exception as exc:
+        logger.warning(f"Intelligence health DB fallback: {type(exc).__name__}")
+        return {"status": "unavailable", "freshness": compute_freshness_metadata([], [])}
     freshness = compute_freshness_metadata(sources, runs)
     latest = runs[0] if runs else None
     return {

@@ -5,6 +5,10 @@ import time
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorDatabase
+try:
+    import certifi
+except ImportError:
+    certifi = None
 
 logger = logging.getLogger("sankalp.db")
 ROOT_DIR = Path(__file__).parent
@@ -63,14 +67,16 @@ def get_mongo_client() -> Optional[AsyncIOMotorClient]:
     mongo_url = os.environ.get('MONGO_URL')
     if mongo_url:
         try:
-            _client = AsyncIOMotorClient(
-                mongo_url,
-                serverSelectionTimeoutMS=5000,
-                connectTimeoutMS=5000,
-                socketTimeoutMS=15000,
-                maxIdleTimeMS=45000,
-                maxPoolSize=10
-            )
+            client_kwargs: Dict[str, Any] = {
+                "serverSelectionTimeoutMS": 5000,
+                "connectTimeoutMS": 5000,
+                "socketTimeoutMS": 15000,
+                "maxIdleTimeMS": 45000,
+                "maxPoolSize": 10,
+            }
+            if certifi is not None and ("mongodb+srv://" in mongo_url or "tls=true" in mongo_url.lower() or "ssl=true" in mongo_url.lower()):
+                client_kwargs["tlsCAFile"] = certifi.where()
+            _client = AsyncIOMotorClient(mongo_url, **client_kwargs)
             return _client
         except Exception as e:
             logger.error(f"Failed to initialize MongoDB Atlas client: {type(e).__name__}")

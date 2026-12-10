@@ -752,6 +752,37 @@ async def run_cie_tests():
             traceback.print_exc()
             record("Auth protection (admin/guest/cron), Margadarshak & Samarthya CIE integration", repr(e))
 
+    # 5. Unreachable / Failing Database Graceful Degradation
+    try:
+        class FailingCollection:
+            def find(self, *a, **kw):
+                raise RuntimeError("Simulated ServerSelectionTimeoutError")
+            async def find_one(self, *a, **kw):
+                raise RuntimeError("Simulated ServerSelectionTimeoutError")
+
+        class FailingDB:
+            def __getattr__(self, name):
+                return FailingCollection()
+
+        server.db = FailingDB()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as fcli:
+            for ep in [
+                "/api/intelligence/health",
+                "/api/intelligence/overview",
+                "/api/intelligence/trending-skills",
+                "/api/intelligence/skills/python",
+                "/api/intelligence/roles",
+                "/api/intelligence/opportunities",
+                "/api/intelligence/resources",
+                "/api/intelligence/trends/history",
+                "/api/intelligence/sources/status",
+            ]:
+                resp = await fcli.get(ep)
+                assert resp.status_code == 200, f"{ep} returned {resp.status_code} on failing DB"
+        record("Unreachable DB graceful 200 fallback across all public CIE endpoints")
+    except Exception as e:
+        record("Unreachable DB graceful 200 fallback across all public CIE endpoints", repr(e))
+
     print("\n" + "=" * 75)
     print(f"CIE TEST RESULTS: {passed} PASSED, {failed} FAILED")
     print("=" * 75)
