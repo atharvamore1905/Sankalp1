@@ -12,6 +12,7 @@ from typing import Dict, Any, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from models import utc_now
+from cie.geo import classify_location
 
 # Canonical skill ontology:
 # slug -> {name, category, aliases, related}
@@ -492,8 +493,16 @@ def compute_expiration_status(published_at: datetime, expires_at: Optional[datet
     return "active"
 
 
-def make_dedupe_key(normalized_title: str, organization: str) -> str:
-    raw = f"{normalized_title.lower().strip()}::{organization.lower().strip()}"
+def _normalize_org_for_dedupe(organization: str) -> str:
+    s = organization.lower().strip()
+    s = re.sub(r"\b(inc|llc|ltd|pvt|private|limited|corp|corporation|technologies|labs)\b\.?", "", s)
+    return re.sub(r"[^a-z0-9]+", " ", s).strip()
+
+
+def make_dedupe_key(normalized_title: str, organization: str, city: Optional[str] = None) -> str:
+    org_norm = _normalize_org_for_dedupe(organization)
+    city_norm = (city or "").lower().strip()
+    raw = f"{normalized_title.lower().strip()}::{org_norm}::{city_norm}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
@@ -527,9 +536,19 @@ def validate_and_normalize_opportunity(raw: Dict[str, Any], source_id: str, sour
 
     norm_title = normalize_job_title(title_raw)
     org_clean = strip_html(org_raw, max_len=120)
-    location_clean = strip_html(raw.get("location") or "Remote", max_len=120) or "Remote"
+    raw_loc_str = strip_html(raw.get("location") or "", max_len=160)
     job_type_clean = strip_html(raw.get("job_type") or "Full-time", max_len=50) or "Full-time"
     desc_clean = strip_html(raw.get("description") or "", max_len=600)
+
+    geo = classify_location(
+        raw_location=raw_loc_str or None,
+        raw_country=raw.get("country"),
+        workplace_type=raw.get("workplace_type"),
+        remote_flag=raw.get("remote_flag") if isinstance(raw.get("remote_flag"), bool) else None,
+        title=norm_title,
+        description=desc_clean,
+    )
+    location_clean = geo["location"]
 
     explicit_tags = raw.get("tags") if isinstance(raw.get("tags"), list) else []
     skills = extract_skills_from_text(f"{norm_title} {desc_clean}", explicit_tags=explicit_tags)
@@ -543,7 +562,7 @@ def validate_and_normalize_opportunity(raw: Dict[str, Any], source_id: str, sour
         quality += 0.2
     if skills:
         quality += 0.2
-    if location_clean:
+    if geo["location_verified"]:
         quality += 0.1
     if exp_level != "Unspecified" or salary_info:
         quality += 0.1
@@ -551,7 +570,7 @@ def validate_and_normalize_opportunity(raw: Dict[str, Any], source_id: str, sour
 
     external_ref = str(raw.get("external_id") or url_raw).strip()
     opp_id = make_deterministic_id(source_id, external_ref)
-    dedupe_key = make_dedupe_key(norm_title, org_clean)
+    dedupe_key = make_dedupe_key(norm_title, org_clean, geo.get("city"))
 
     return {
         "opportunity_id": opp_id,
@@ -559,6 +578,17 @@ def validate_and_normalize_opportunity(raw: Dict[str, Any], source_id: str, sour
         "normalized_title": norm_title,
         "organization": org_clean,
         "location": location_clean,
+        "raw_location": geo["raw_location"],
+        "city": geo["city"],
+        "primary_cities": geo["primary_cities"],
+        "state": geo["state"],
+        "country": geo["country"],
+        "country_code": geo["country_code"],
+        "work_mode": geo["work_mode"],
+        "india_eligible": geo["india_eligible"],
+        "geo_tier": geo["geo_tier"],
+        "geo_score": geo["geo_score"],
+        "location_verified": geo["location_verified"],
         "job_type": job_type_clean,
         "required_skills": skills,
         "experience_level": exp_level,

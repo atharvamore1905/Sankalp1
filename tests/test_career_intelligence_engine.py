@@ -49,6 +49,7 @@ from cie.normalization import (
     validate_and_normalize_opportunity,
     validate_and_normalize_learning_resource,
 )
+from cie.geo import classify_location, compute_opportunity_rank_score
 from cie.sources import (
     BaseIntelligenceSource,
     SourceMetadata,
@@ -449,6 +450,63 @@ async def run_cie_tests():
     except Exception as e:
         record("Date validation, URL guards, record rejection & no fabricated cost", e)
 
+    # 1b. Geographic Normalization & India-First Classification
+    print("\n--- 1b. Geographic Normalization, India Eligibility & Ranking ---")
+    try:
+        g_pune = classify_location("Pune, Maharashtra, India")
+        assert g_pune["city"] == "Pune" and g_pune["state"] == "Maharashtra"
+        assert g_pune["india_eligible"] is True and g_pune["geo_tier"] == "tier_1_primary"
+        assert g_pune["geo_score"] == 100
+
+        g_blr = classify_location("Bangalore, Karnataka", workplace_type="hybrid")
+        assert g_blr["city"] == "Bengaluru" and g_blr["work_mode"] == "Hybrid"
+        assert g_blr["geo_tier"] == "tier_1_primary" and g_blr["geo_score"] == 95
+
+        g_bom = classify_location("Mumbai - BKC, India")
+        assert g_bom["city"] == "Mumbai" and g_bom["geo_tier"] == "tier_1_primary"
+        assert g_bom["geo_score"] == 90
+
+        g_nagpur = classify_location("Nagpur, Maharashtra")
+        assert g_nagpur["city"] == "Nagpur" and g_nagpur["geo_tier"] == "tier_2_maharashtra"
+        assert g_nagpur["geo_score"] == 75 and g_nagpur["india_eligible"] is True
+
+        g_hyd = classify_location("Hyderabad, Telangana, India")
+        assert g_hyd["city"] == "Hyderabad" and g_hyd["geo_tier"] == "tier_2_india"
+        assert g_hyd["geo_score"] == 65 and g_hyd["india_eligible"] is True
+
+        g_rem_in = classify_location("Remote - India")
+        assert g_rem_in["work_mode"] == "Remote" and g_rem_in["india_eligible"] is True
+        assert g_rem_in["geo_tier"] == "tier_3_india_remote" and g_rem_in["geo_score"] == 55
+
+        # Bare "Remote" or "APAC" must NOT be assumed India-eligible
+        g_bare_rem = classify_location("Remote")
+        assert g_bare_rem["india_eligible"] is False and g_bare_rem["geo_tier"] == "unverified"
+        g_apac = classify_location("APAC Remote")
+        assert g_apac["india_eligible"] is False and g_apac["geo_tier"] == "unverified"
+
+        # International-only must be excluded
+        g_de = classify_location("Berlin, Germany", remote_flag=True)
+        assert g_de["india_eligible"] is False and g_de["geo_tier"] == "international"
+        g_us = classify_location("USA Only", remote_flag=True)
+        assert g_us["india_eligible"] is False and g_us["geo_tier"] == "international"
+
+        # Multi-city with International + India remote
+        g_multi = classify_location("Bengaluru, India; Pune, India")
+        assert g_multi["india_eligible"] is True
+        assert "Pune" in g_multi["primary_cities"] and "Bengaluru" in g_multi["primary_cities"]
+        assert g_multi["geo_score"] == 100
+
+        # Priority ordering check: Pune > Bengaluru > Mumbai
+        now_s = datetime.now(timezone.utc).isoformat()
+        s_pune = compute_opportunity_rank_score({"geo_score": 100, "published_at": now_s, "data_quality_score": 0.8})
+        s_blr = compute_opportunity_rank_score({"geo_score": 95, "published_at": now_s, "data_quality_score": 0.8})
+        s_bom = compute_opportunity_rank_score({"geo_score": 90, "published_at": now_s, "data_quality_score": 0.8})
+        assert s_pune > s_blr > s_bom
+
+        record("India-first geographic normalization, bare-Remote rejection, & Pune > Bengaluru > Mumbai ranking")
+    except Exception as e:
+        record("India-first geographic normalization, bare-Remote rejection, & Pune > Bengaluru > Mumbai ranking", e)
+
     # 2. HTTP Retry, Timeout & Rate Limiting
     print("\n--- 2. Acquisition Resiliency (Retries, 429, Timeouts, Optional Keys) ---")
     try:
@@ -652,7 +710,10 @@ async def run_cie_tests():
             assert r_ov.status_code == 200
             ov = r_ov.json()
             assert ov["available"] is True
-            assert ov["summary"]["active_opportunities_count"] == 3  # j5_expired excluded
+            # j2 (Bengaluru) and j3 (Pune) are India-eligible; j1 is bare "Remote" (unverified); j5 expired
+            assert ov["summary"]["active_opportunities_count"] == 2
+            assert ov["geographic_summary"]["pune"] == 1
+            assert ov["geographic_summary"]["bengaluru"] == 1
             assert len(ov["top_trending_skills"]) >= 1
 
             r_ts = await client.get("/api/intelligence/trending-skills?page=1&limit=2&search=py")
@@ -667,11 +728,21 @@ async def run_cie_tests():
             assert r_sd_slug.json()["skill_name"] == "Python"
             assert len(r_sd_slug.json()["trend_history"]) == 2  # yesterday + today
 
-            # Opportunities endpoint filters out expired listings
+            # Opportunities endpoint filters out expired listings & bare Remote by default; Pune ranks first
             r_opps = await client.get("/api/intelligence/opportunities?skill=Python")
             assert r_opps.status_code == 200
-            assert r_opps.json()["total"] == 3
-            assert all(o["expiration_status"] != "expired" for o in r_opps.json()["items"])
+            opps_data = r_opps.json()
+            assert opps_data["total"] == 2
+            assert {o["city"] for o in opps_data["items"]} == {"Pune", "Bengaluru"}
+            assert all(o["expiration_status"] != "expired" and o["india_eligible"] is True for o in opps_data["items"])
+
+            # City & unverified filters
+            r_pune = await client.get("/api/intelligence/opportunities?location_filter=pune")
+            assert r_pune.status_code == 200 and r_pune.json()["total"] == 1
+            r_blr = await client.get("/api/intelligence/opportunities?location_filter=bengaluru")
+            assert r_blr.status_code == 200 and r_blr.json()["total"] == 1
+            r_unv = await client.get("/api/intelligence/opportunities?location_filter=include_unverified")
+            assert r_unv.status_code == 200 and r_unv.json()["total"] == 3
 
             # Resources & Sources status (no credentials leaked)
             r_res = await client.get("/api/intelligence/resources?free_only=true")
@@ -689,7 +760,9 @@ async def run_cie_tests():
 
             record("CIE public APIs, pagination, filtering, skill detail & Drishtikon genuine history")
         except Exception as e:
-            record("CIE public APIs, pagination, filtering, skill detail & Drishtikon genuine history", e)
+            import traceback
+            traceback.print_exc()
+            record("CIE public APIs, pagination, filtering, skill detail & Drishtikon genuine history", repr(e))
 
         try:
             # Guest/unauth cannot hit admin CIE endpoints or cron without secret

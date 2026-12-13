@@ -86,6 +86,8 @@ const Jigyasa = () => {
   const [industryFilter, setIndustryFilter] = useState("all");
   const [experienceFilter, setExperienceFilter] = useState("all");
   const [jobTypeFilter, setJobTypeFilter] = useState("all");
+  const [workModeFilter, setWorkModeFilter] = useState("all");
+  const [locationFilter, setLocationFilter] = useState("default");
   const [daysFilter, setDaysFilter] = useState("30");
   const [freeOnlyFilter, setFreeOnlyFilter] = useState(false);
 
@@ -94,6 +96,8 @@ const Jigyasa = () => {
   const [trendingSkills, setTrendingSkills] = useState([]);
   const [catalogSkills, setCatalogSkills] = useState([]);
   const [opportunities, setOpportunities] = useState([]);
+  const [geoSummary, setGeoSummary] = useState(null);
+  const [oppFeedNotice, setOppFeedNotice] = useState("");
   const [emergingRoles, setEmergingRoles] = useState([]);
   const [catalogJobs, setCatalogJobs] = useState([]);
   const [learningResources, setLearningResources] = useState([]);
@@ -112,22 +116,32 @@ const Jigyasa = () => {
     setIndustryFilter("all");
     setExperienceFilter("all");
     setJobTypeFilter("all");
-    fetchTabData(activeTab);
+    setWorkModeFilter("all");
+    fetchTabData(activeTab, locationFilter);
   }, [activeTab]);
+
+  const handleLocationFilterChange = (nextLoc) => {
+    setLocationFilter(nextLoc);
+    if (activeTab === "opportunities") {
+      fetchTabData("opportunities", nextLoc);
+    }
+  };
 
   const fetchOverview = async () => {
     try {
       const res = await axios.get(`${API}/intelligence/overview`);
       setOverview(res.data);
       if (res.data?.freshness) setFreshness(res.data.freshness);
+      if (res.data?.geographic_summary) setGeoSummary(res.data.geographic_summary);
     } catch {
       // Non-fatal; individual tabs still load
     }
   };
 
-  const fetchTabData = async (tab) => {
+  const fetchTabData = async (tab, locOverride) => {
     setLoading(true);
     setError("");
+    const activeLoc = locOverride || locationFilter || "default";
     try {
       if (tab === "skills") {
         const [trendRes, catRes] = await Promise.all([
@@ -138,8 +152,12 @@ const Jigyasa = () => {
         setCatalogSkills(catRes.data?.skills || []);
         if (trendRes.data?.freshness) setFreshness(trendRes.data.freshness);
       } else if (tab === "opportunities") {
-        const res = await axios.get(`${API}/intelligence/opportunities`, { params: { limit: 60 } });
+        const res = await axios.get(`${API}/intelligence/opportunities`, {
+          params: { limit: 60, location_filter: activeLoc },
+        });
         setOpportunities(res.data?.items || []);
+        if (res.data?.geo_summary) setGeoSummary(res.data.geo_summary);
+        setOppFeedNotice(res.data?.feed_notice || "");
       } else if (tab === "jobs") {
         const [rolesRes, jobsRes] = await Promise.all([
           axios.get(`${API}/intelligence/roles`, { params: { limit: 50 } }),
@@ -222,11 +240,13 @@ const Jigyasa = () => {
         (o.experience_level || "").toLowerCase() === experienceFilter.toLowerCase();
       const matchesType =
         jobTypeFilter === "all" || (o.job_type || "").toLowerCase().includes(jobTypeFilter.toLowerCase());
+      const matchesMode =
+        workModeFilter === "all" || (o.work_mode || "").toLowerCase() === workModeFilter.toLowerCase();
       const pubTs = o.published_at ? new Date(o.published_at).getTime() : 0;
       const matchesTime = !pubTs || pubTs >= cutoff;
-      return matchesQ && matchesInd && matchesExp && matchesType && matchesTime;
+      return matchesQ && matchesInd && matchesExp && matchesType && matchesMode && matchesTime;
     });
-  }, [opportunities, searchTerm, industryFilter, experienceFilter, jobTypeFilter, daysFilter]);
+  }, [opportunities, searchTerm, industryFilter, experienceFilter, jobTypeFilter, workModeFilter, daysFilter]);
 
   const filteredRoles = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
@@ -452,6 +472,17 @@ const Jigyasa = () => {
                   <option value="Lead">Lead</option>
                 </select>
                 <select
+                  aria-label="Filter opportunities by work mode"
+                  value={workModeFilter}
+                  onChange={(e) => setWorkModeFilter(e.target.value)}
+                  className="h-9 rounded-lg border border-[#E1E5E2] bg-[#FAF8F3] px-2.5 text-xs font-medium text-[#021227]"
+                >
+                  <option value="all">All Modes</option>
+                  <option value="Onsite">Onsite</option>
+                  <option value="Hybrid">Hybrid</option>
+                  <option value="Remote">Remote (India)</option>
+                </select>
+                <select
                   aria-label="Filter opportunities by job type"
                   value={jobTypeFilter}
                   onChange={(e) => setJobTypeFilter(e.target.value)}
@@ -460,7 +491,7 @@ const Jigyasa = () => {
                   <option value="all">All Job Types</option>
                   <option value="Full">Full-time</option>
                   <option value="Contract">Contract</option>
-                  <option value="Remote">Remote</option>
+                  <option value="Intern">Internship</option>
                 </select>
                 <select
                   aria-label="Filter opportunities by time window"
@@ -739,85 +770,140 @@ const Jigyasa = () => {
           </TabsContent>
 
           {/* TAB 2: LIVE VALIDATED OPPORTUNITIES */}
-          <TabsContent value="opportunities" data-testid="opportunities-content" className="mt-6">
+          <TabsContent value="opportunities" data-testid="opportunities-content" className="mt-6 space-y-4">
+            <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Filter opportunities by Indian market location">
+              {[
+                { id: "default", label: "Primary Cities", count: geoSummary?.tier_1_total },
+                { id: "pune", label: "Pune", count: geoSummary?.pune },
+                { id: "bengaluru", label: "Bengaluru", count: geoSummary?.bengaluru },
+                { id: "mumbai", label: "Mumbai", count: geoSummary?.mumbai },
+                {
+                  id: "maharashtra",
+                  label: "Maharashtra",
+                  count:
+                    geoSummary
+                      ? (geoSummary.pune || 0) + (geoSummary.mumbai || 0) + (geoSummary.maharashtra_other || 0)
+                      : undefined,
+                },
+                { id: "all_india", label: "All India", count: geoSummary?.india_eligible_total },
+                { id: "remote_india", label: "Remote (India)", count: geoSummary?.remote_india },
+              ].map((locOpt) => (
+                <button
+                  key={locOpt.id}
+                  type="button"
+                  data-testid={`loc-filter-${locOpt.id}`}
+                  onClick={() => handleLocationFilterChange(locOpt.id)}
+                  className={cn(
+                    "rounded-full border px-3 py-1.5 text-xs font-semibold transition-colors",
+                    locationFilter === locOpt.id
+                      ? "border-[#0D7377] bg-[#0D7377] text-white"
+                      : "border-[#E1E5E2] bg-white text-[#021227] hover:border-[#0D7377]"
+                  )}
+                >
+                  {locOpt.label}
+                  {typeof locOpt.count === "number" ? ` (${locOpt.count})` : ""}
+                </button>
+              ))}
+            </div>
+
+            {oppFeedNotice && (
+              <div className="rounded-lg border border-[#0D7377]/20 bg-[#DCE9E6]/60 px-3.5 py-2 text-xs text-[#021227]">
+                {oppFeedNotice}
+              </div>
+            )}
+
             {loading ? (
               <LoadingState cards={6} columns={3} label="Loading verified job opportunities" />
             ) : error ? (
-              <ErrorState message={error} onRetry={() => fetchTabData("opportunities")} />
+              <ErrorState message={error} onRetry={() => fetchTabData("opportunities", locationFilter)} />
             ) : filteredOpportunities.length === 0 ? (
               <EmptyState
                 icon={Briefcase}
                 title="No live opportunities match your filters"
-                description="Live opportunities populate automatically during scheduled Career Intelligence Engine runs, or try broadening your filters."
+                description="Try switching to All India or Remote (India), or broadening your skill and industry filters."
               />
             ) : (
               <div className="grid gap-5 md:grid-cols-2 lg:grid-cols-3">
-                {filteredOpportunities.map((opp) => (
-                  <article
-                    key={opp.opportunity_id}
-                    data-testid={`opportunity-card-${opp.opportunity_id}`}
-                    className="surface-card flex flex-col justify-between p-5"
-                  >
-                    <div>
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <StatusBadge variant="teal">{opp.industry}</StatusBadge>
-                        <StatusBadge variant="neutral">{opp.job_type}</StatusBadge>
-                      </div>
-                      <h2 className="mt-3 font-display text-lg font-bold text-[#021227]">
-                        {opp.title}
-                      </h2>
-                      <p className="mt-1 text-sm font-medium text-[#0D7377]">
-                        {opp.organization}
-                      </p>
+                {filteredOpportunities.map((opp) => {
+                  const workModeLabel =
+                    opp.work_mode === "Remote" && opp.india_eligible
+                      ? "Remote (India-Eligible)"
+                      : opp.work_mode && opp.work_mode !== "Unspecified"
+                        ? opp.work_mode
+                        : opp.job_type;
+                  const cityDisplay = opp.city || opp.location;
+                  return (
+                    <article
+                      key={opp.opportunity_id}
+                      data-testid={`opportunity-card-${opp.opportunity_id}`}
+                      className="surface-card flex flex-col justify-between p-5"
+                    >
+                      <div>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <StatusBadge variant="teal">{opp.industry}</StatusBadge>
+                          <StatusBadge variant={opp.work_mode === "Remote" ? "navy" : "neutral"}>
+                            {workModeLabel}
+                          </StatusBadge>
+                        </div>
+                        <h2 className="mt-3 font-display text-lg font-bold text-[#021227]">
+                          {opp.title}
+                        </h2>
+                        <p className="mt-1 text-sm font-medium text-[#0D7377]">
+                          {opp.organization}
+                        </p>
 
-                      <div className="mt-2.5 flex flex-wrap items-center gap-3 text-xs text-[#667477]">
-                        <span className="inline-flex items-center gap-1">
-                          <MapPin className="h-3.5 w-3.5 text-[#0D7377]" aria-hidden="true" />
-                          {opp.location}
-                        </span>
-                        {opp.experience_level && opp.experience_level !== "Unspecified" && (
-                          <span>• {opp.experience_level}</span>
+                        <div className="mt-2.5 flex flex-wrap items-center gap-3 text-xs text-[#667477]">
+                          <span className="inline-flex items-center gap-1 font-medium text-[#021227]">
+                            <MapPin className="h-3.5 w-3.5 text-[#0D7377]" aria-hidden="true" />
+                            {cityDisplay}
+                          </span>
+                          {opp.state && opp.state !== cityDisplay && (
+                            <span>• {opp.state}</span>
+                          )}
+                          {opp.experience_level && opp.experience_level !== "Unspecified" && (
+                            <span>• {opp.experience_level}</span>
+                          )}
+                        </div>
+
+                        {opp.required_skills?.length > 0 && (
+                          <div className="mt-3 flex flex-wrap gap-1.5">
+                            {opp.required_skills.slice(0, 4).map((sk) => (
+                              <StatusBadge key={sk} variant="neutral">
+                                {sk}
+                              </StatusBadge>
+                            ))}
+                          </div>
                         )}
                       </div>
 
-                      {opp.required_skills?.length > 0 && (
-                        <div className="mt-3 flex flex-wrap gap-1.5">
-                          {opp.required_skills.slice(0, 4).map((sk) => (
-                            <StatusBadge key={sk} variant="neutral">
-                              {sk}
-                            </StatusBadge>
-                          ))}
+                      <div className="mt-5 flex items-center justify-between gap-2 border-t border-[#E1E5E2] pt-3.5 text-xs">
+                        <div className="min-w-0">
+                          <p className="truncate font-medium text-[#021227]">{opp.source_name}</p>
+                          <p className="text-[11px] text-[#667477]">
+                            {formatIntelligenceTimestamp(opp.published_at)}
+                          </p>
                         </div>
-                      )}
-                    </div>
-
-                    <div className="mt-5 flex items-center justify-between gap-2 border-t border-[#E1E5E2] pt-3.5 text-xs">
-                      <div className="min-w-0">
-                        <p className="truncate font-medium text-[#021227]">{opp.source_name}</p>
-                        <p className="text-[11px] text-[#667477]">
-                          {formatIntelligenceTimestamp(opp.published_at)}
-                        </p>
-                      </div>
-                      {isSafeHttpUrl(opp.original_url) && (
-                        <Button
-                          asChild
-                          size="sm"
-                          variant="outline"
-                          className="shrink-0 border-[#0D7377] text-[#0D7377] hover:bg-[#0D7377] hover:text-white"
-                        >
-                          <a
-                            href={opp.original_url}
-                            target="_blank"
-                            rel="noopener noreferrer"
+                        {isSafeHttpUrl(opp.original_url) && (
+                          <Button
+                            asChild
+                            size="sm"
+                            variant="outline"
+                            className="shrink-0 border-[#0D7377] text-[#0D7377] hover:bg-[#0D7377] hover:text-white"
                           >
-                            <span>Apply</span>
-                            <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-                          </a>
-                        </Button>
-                      )}
-                    </div>
-                  </article>
-                ))}
+                            <a
+                              href={opp.original_url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                            >
+                              <span>Apply</span>
+                              <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                            </a>
+                          </Button>
+                        )}
+                      </div>
+                    </article>
+                  );
+                })}
               </div>
             )}
           </TabsContent>
@@ -858,6 +944,7 @@ const Jigyasa = () => {
                             </h3>
                             <p className="mt-1 text-xs text-[#667477]">
                               Experience: {role.experience_level}
+                              {role.top_cities?.length > 0 ? ` • ${role.top_cities.slice(0, 3).join(", ")}` : ""}
                             </p>
                             {role.required_skills?.length > 0 && (
                               <div className="mt-3 flex flex-wrap gap-1.5">

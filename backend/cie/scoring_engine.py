@@ -14,6 +14,7 @@ from typing import Dict, Any, List, Optional, Tuple
 
 from models import utc_now
 from cie.normalization import normalize_skill_name, parse_verified_date, SKILL_ONTOLOGY
+from cie.geo import classify_location
 
 logger = logging.getLogger("sankalp.cie.scoring")
 
@@ -74,6 +75,8 @@ def compute_skill_trend_record(
     previous_snapshot: Optional[Dict[str, Any]] = None,
     first_detected: Optional[datetime] = None,
     calculation_date: Optional[str] = None,
+    indian_job_mentions: Optional[int] = None,
+    primary_city_mentions: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Pure, deterministic scoring function for a single skill.
@@ -147,6 +150,8 @@ def compute_skill_trend_record(
         "growth_rate": growth_rate,
         "demand_signals": {
             "job_mentions": job_mentions,
+            "indian_job_mentions": job_mentions if indian_job_mentions is None else indian_job_mentions,
+            "primary_city_mentions": 0 if primary_city_mentions is None else primary_city_mentions,
             "recent_job_mentions_14d": recent_job_mentions,
             "ecosystem_mentions": ecosystem_mentions,
             "stackoverflow_questions": stackoverflow_count,
@@ -180,9 +185,27 @@ async def recalculate_trends_and_history(
     now = utc_now()
     today_str = now.strftime("%Y-%m-%d")
 
-    # 1. Load active opportunities (non-expired)
+    # 1. Load active opportunities (non-expired) and ensure geographic classification
     all_opps = await db.career_opportunities.find({}, {"_id": 0}).to_list(2000)
     active_opps = [o for o in all_opps if o.get("expiration_status") != "expired"]
+
+    enriched_opps: List[Dict[str, Any]] = []
+    for o in active_opps:
+        if "geo_tier" not in o or "india_eligible" not in o:
+            geo = classify_location(
+                raw_location=o.get("raw_location") or o.get("location"),
+                raw_country=o.get("country"),
+                workplace_type=o.get("work_mode") if o.get("work_mode") in ("Onsite", "Hybrid", "Remote") else None,
+                title=o.get("title"),
+                description=o.get("description_excerpt"),
+            )
+            o_copy = {**o, **geo}
+        else:
+            o_copy = o
+        enriched_opps.append(o_copy)
+
+    indian_opps = [o for o in enriched_opps if o.get("india_eligible")]
+    relevant_opps = indian_opps if indian_opps else [o for o in enriched_opps if o.get("geo_tier") != "international"]
 
     # Accumulators per canonical skill_id
     skill_acc: Dict[str, Dict[str, Any]] = {}
@@ -197,6 +220,8 @@ async def recalculate_trends_and_history(
                 "skill_name": canon,
                 "category": cat,
                 "job_mentions": 0,
+                "indian_job_mentions": 0,
+                "primary_city_mentions": 0,
                 "recent_job_mentions": 0,
                 "weighted_job_mentions": 0.0,
                 "ecosystem_mentions": 0,
@@ -210,13 +235,23 @@ async def recalculate_trends_and_history(
     # Role accumulator
     role_acc: Dict[str, Dict[str, Any]] = {}
 
-    for opp in active_opps:
+    for opp in relevant_opps:
         src_id = opp.get("source_id", "unknown")
         rel = source_reliability_map.get(src_id, 0.85)
         pub_dt = parse_verified_date(opp.get("published_at")) or now
         age_days = max(0.0, (now - pub_dt).total_seconds() / 86400.0)
         is_recent = age_days <= 14.0
         recency_weight = 1.0 if age_days <= 7 else (0.85 if age_days <= 21 else 0.6)
+
+        tier = opp.get("geo_tier", "unverified")
+        if tier == "tier_1_primary":
+            geo_weight = 1.5
+        elif tier in ("tier_2_maharashtra", "tier_2_india"):
+            geo_weight = 1.25
+        elif opp.get("india_eligible"):
+            geo_weight = 1.0
+        else:
+            geo_weight = 0.75
 
         norm_title = opp.get("normalized_title") or opp.get("title") or "Role"
         role_key = norm_title.lower().strip()
@@ -228,9 +263,16 @@ async def recalculate_trends_and_history(
                 "experience_level": opp.get("experience_level") or "Unspecified",
                 "skills": defaultdict(int),
                 "count": 0,
+                "primary_city_count": 0,
+                "cities": defaultdict(int),
                 "source_ids": set(),
             }
         role_acc[role_key]["count"] += 1
+        if tier == "tier_1_primary":
+            role_acc[role_key]["primary_city_count"] += 1
+        for c in opp.get("primary_cities") or ([opp.get("city")] if opp.get("city") else []):
+            if c:
+                role_acc[role_key]["cities"][c] += 1
         role_acc[role_key]["source_ids"].add(src_id)
 
         for raw_sk in opp.get("required_skills", []):
@@ -239,9 +281,13 @@ async def recalculate_trends_and_history(
                 continue
             acc = skill_acc[slug]
             acc["job_mentions"] += 1
+            if opp.get("india_eligible"):
+                acc["indian_job_mentions"] += 1
+            if tier == "tier_1_primary":
+                acc["primary_city_mentions"] += 1
             if is_recent:
                 acc["recent_job_mentions"] += 1
-            acc["weighted_job_mentions"] += rel * recency_weight
+            acc["weighted_job_mentions"] += rel * recency_weight * geo_weight
             acc["sources"][src_id] += 1
             acc["roles"][norm_title] += 1
             role_acc[role_key]["skills"][acc["skill_name"]] += 1
@@ -310,6 +356,8 @@ async def recalculate_trends_and_history(
             previous_snapshot=prev_snapshot_map.get(slug),
             first_detected=first_det,
             calculation_date=today_str,
+            indian_job_mentions=acc["indian_job_mentions"],
+            primary_city_mentions=acc["primary_city_mentions"],
         )
         computed_trends.append(trend_doc)
 
@@ -359,12 +407,13 @@ async def recalculate_trends_and_history(
         )
         history_written += 1
 
-    # 4. Update CareerRoles derived from live opportunities (keep top emerging roles)
+    # 4. Update CareerRoles derived from live Indian opportunities
     from cie.normalization import slugify
-    top_roles = sorted(role_acc.values(), key=lambda r: r["count"], reverse=True)[:80]
+    top_roles = sorted(role_acc.values(), key=lambda r: (r["primary_city_count"], r["count"]), reverse=True)[:80]
     for r in top_roles:
         r_slug = slugify(r["role_name"])
         top_req_skills = [k for k, _ in sorted(r["skills"].items(), key=lambda x: x[1], reverse=True)[:8]]
+        top_cities = [k for k, _ in sorted(r["cities"].items(), key=lambda x: x[1], reverse=True)[:4]]
         role_doc = {
             "role_id": r_slug,
             "role_name": r["role_name"],
@@ -374,6 +423,8 @@ async def recalculate_trends_and_history(
             "experience_level": r["experience_level"],
             "required_skills": top_req_skills,
             "opportunity_count": r["count"],
+            "primary_city_count": r["primary_city_count"],
+            "top_cities": top_cities,
             "demand_level": "High" if r["count"] >= 3 else "Medium",
             "source_ids": list(r["source_ids"]),
             "last_updated": now.isoformat(),
@@ -384,10 +435,17 @@ async def recalculate_trends_and_history(
             upsert=True,
         )
 
-    # 5. Record industry & market_summary daily history snapshots for Drishtikon
+    # 5. Record industry & geo daily history snapshots for Drishtikon
     industry_counts: Dict[str, int] = defaultdict(int)
-    for opp in active_opps:
+    geo_counts: Dict[str, int] = defaultdict(int)
+    for opp in relevant_opps:
         industry_counts[opp.get("industry") or "Software Engineering"] += 1
+        for pc in opp.get("primary_cities") or []:
+            geo_counts[pc] += 1
+        if opp.get("geo_tier") == "tier_3_india_remote":
+            geo_counts["Remote (India-Eligible)"] += 1
+        elif opp.get("geo_tier") in ("tier_2_maharashtra", "tier_2_india"):
+            geo_counts["Other India Cities"] += 1
 
     for ind, cnt in industry_counts.items():
         ind_id = slugify(ind)
@@ -408,6 +466,29 @@ async def recalculate_trends_and_history(
                     "trend_status": "Stable",
                 },
                 "$setOnInsert": {"snapshot_id": f"ind-{ind_id}-{today_str}"},
+            },
+            upsert=True,
+        )
+
+    for geo_label, cnt in geo_counts.items():
+        geo_id = slugify(geo_label)
+        await db.trend_history.update_one(
+            {"entity_type": "market_geo", "entity_id": geo_id, "measurement_date": today_str},
+            {
+                "$set": {
+                    "entity_id": geo_id,
+                    "entity_type": "market_geo",
+                    "entity_name": geo_label,
+                    "score": float(cnt),
+                    "mention_count": cnt,
+                    "measurement_date": today_str,
+                    "measured_at": now.isoformat(),
+                    "supporting_data": {"active_opportunities": cnt},
+                    "confidence_score": 0.9 if cnt >= 3 else 0.6,
+                    "confidence_level": "High confidence" if cnt >= 3 else "Moderate confidence",
+                    "trend_status": "Stable",
+                },
+                "$setOnInsert": {"snapshot_id": f"geo-{geo_id}-{today_str}"},
             },
             upsert=True,
         )

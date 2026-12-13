@@ -28,6 +28,7 @@ from typing import Dict, Any, List, Optional
 import httpx
 
 from cie.normalization import strip_html, is_valid_http_url, extract_skills_from_text, parse_verified_date
+from cie.geo import classify_location
 
 logger = logging.getLogger("sankalp.cie.sources")
 
@@ -194,7 +195,8 @@ class RemotiveSource(BaseIntelligenceSource):
                 "external_id": item.get("id") or item.get("url"),
                 "title": item.get("title"),
                 "organization": item.get("company_name"),
-                "location": item.get("candidate_required_location") or "Remote",
+                "location": item.get("candidate_required_location") or "",
+                "remote_flag": True,
                 "job_type": (item.get("job_type") or "full_time").replace("_", "-").title(),
                 "category": item.get("category"),
                 "tags": item.get("tags") or [],
@@ -260,14 +262,13 @@ class ArbeitnowSource(BaseIntelligenceSource):
                 continue
             job_types = item.get("job_types") or []
             jtype = job_types[0] if isinstance(job_types, list) and job_types else ("Remote" if item.get("remote") else "Full-time")
-            loc = item.get("location") or ("Remote" if item.get("remote") else "Unspecified")
-            if item.get("remote") and "remote" not in str(loc).lower():
-                loc = f"{loc} (Remote)"
+            loc = item.get("location") or ""
             opportunities.append({
                 "external_id": item.get("slug") or item.get("url"),
                 "title": item.get("title"),
                 "organization": item.get("company_name"),
                 "location": loc,
+                "remote_flag": bool(item.get("remote")),
                 "job_type": str(jtype),
                 "category": None,
                 "tags": item.get("tags") or [],
@@ -309,7 +310,7 @@ class JobicySource(BaseIntelligenceSource):
             client,
             "https://jobicy.com/api/v2/remote-jobs",
             self.metadata.source_id,
-            params={"count": 50},
+            params={"count": 50, "geo": "india"},
             min_interval_seconds=2.0,
         )
         latency = int((time.monotonic() - t0) * 1000)
@@ -338,7 +339,8 @@ class JobicySource(BaseIntelligenceSource):
                 "external_id": item.get("id") or item.get("url"),
                 "title": item.get("jobTitle"),
                 "organization": item.get("companyName"),
-                "location": item.get("jobGeo") or "Remote",
+                "location": item.get("jobGeo") or "",
+                "remote_flag": True,
                 "job_type": str(jtype),
                 "experience_level": item.get("jobLevel"),
                 "category": cat,
@@ -433,6 +435,7 @@ class AdzunaSource(BaseIntelligenceSource):
                 "title": item.get("title"),
                 "organization": comp,
                 "location": loc,
+                "country": country.upper(),
                 "job_type": item.get("contract_time") or "Full-time",
                 "category": cat,
                 "salary_info": salary_str,
@@ -980,12 +983,225 @@ class HackerNewsAlgoliaSource(BaseIntelligenceSource):
         )
 
 
+class IndianGreenhouseBoardsSource(BaseIntelligenceSource):
+    metadata = SourceMetadata(
+        source_id="greenhouse_india_boards",
+        source_name="Greenhouse Employer Boards (India Hubs)",
+        source_type="job_market",
+        source_url="https://boards-api.greenhouse.io/v1/boards",
+        collection_method="Official Public ATS JSON API (GET)",
+        auth_required=False,
+        env_var_names=[],
+        rate_limit_info="Official public Greenhouse Job Board API; polite per-company fetch",
+        license_notes="Public company career boards via official Greenhouse Boards API; links directly to employer postings",
+        refresh_frequency="6h",
+        fields_available=["id", "title", "company_name", "location.name", "departments", "updated_at", "absolute_url", "content"],
+        baseline_reliability=0.95,
+    )
+
+    DEFAULT_BOARDS = [
+        ("druva", "Druva", True),
+        ("pubmatic", "PubMatic", True),
+        ("rubrik", "Rubrik", True),
+        ("mongodb", "MongoDB", False),
+        ("datadog", "Datadog", False),
+        ("databricks", "Databricks", False),
+        ("stripe", "Stripe", False),
+        ("twilio", "Twilio", False),
+        ("gitlab", "GitLab", False),
+    ]
+
+    async def collect(self, client: httpx.AsyncClient) -> SourceFetchResult:
+        t0 = time.monotonic()
+        opportunities: List[Dict[str, Any]] = []
+        board_errors: List[str] = []
+        boards_ok = 0
+
+        async def _fetch_board(slug: str, fallback_company: str, with_content: bool):
+            url = f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs"
+            res = await fetch_json_with_retry(
+                client,
+                url,
+                f"{self.metadata.source_id}:{slug}",
+                params={"content": "true"} if with_content else None,
+                timeout_seconds=15.0,
+                min_interval_seconds=0.1,
+            )
+            return slug, fallback_company, res
+
+        board_results = await asyncio.gather(
+            *[_fetch_board(slug, comp, wc) for slug, comp, wc in self.DEFAULT_BOARDS]
+        )
+
+        for slug, fallback_company, res in board_results:
+            if not res["ok"]:
+                board_errors.append(f"{slug}: {res.get('error')}")
+                continue
+            boards_ok += 1
+            jobs = res["data"].get("jobs", []) if isinstance(res["data"], dict) else []
+            for item in jobs:
+                if not isinstance(item, dict):
+                    continue
+                loc_obj = item.get("location") or {}
+                loc_name = loc_obj.get("name") if isinstance(loc_obj, dict) else str(loc_obj or "")
+                title = item.get("title") or ""
+                desc = strip_html(item.get("content") or "", max_len=500)
+                geo = classify_location(
+                    raw_location=loc_name,
+                    title=title,
+                    description=desc,
+                )
+                if not geo["india_eligible"]:
+                    continue
+                depts = item.get("departments") or []
+                dept_name = depts[0].get("name") if isinstance(depts, list) and depts and isinstance(depts[0], dict) else None
+                opportunities.append({
+                    "external_id": f"{slug}:{item.get('id') or item.get('absolute_url')}",
+                    "title": title,
+                    "organization": item.get("company_name") or fallback_company,
+                    "location": loc_name,
+                    "job_type": "Full-time",
+                    "category": dept_name,
+                    "description": desc,
+                    "original_url": item.get("absolute_url"),
+                    "published_at": item.get("first_published") or item.get("updated_at"),
+                })
+
+        latency = int((time.monotonic() - t0) * 1000)
+        if boards_ok == 0:
+            return SourceFetchResult(
+                source_id=self.metadata.source_id,
+                source_name=self.metadata.source_name,
+                source_type=self.metadata.source_type,
+                status="failed",
+                error_message="; ".join(board_errors[:3]) or "All boards failed",
+                latency_ms=latency,
+            )
+        return SourceFetchResult(
+            source_id=self.metadata.source_id,
+            source_name=self.metadata.source_name,
+            source_type=self.metadata.source_type,
+            status="partial" if board_errors else "success",
+            opportunities=opportunities,
+            error_message="; ".join(board_errors[:3]) if board_errors else None,
+            http_status=200,
+            latency_ms=latency,
+        )
+
+
+class IndianLeverBoardsSource(BaseIntelligenceSource):
+    metadata = SourceMetadata(
+        source_id="lever_india_boards",
+        source_name="Lever Employer Postings (India Tech)",
+        source_type="job_market",
+        source_url="https://api.lever.co/v0/postings",
+        collection_method="Official Public ATS JSON API (GET)",
+        auth_required=False,
+        env_var_names=[],
+        rate_limit_info="Official public Lever Postings API; polite per-company fetch",
+        license_notes="Public company postings via official Lever API; links directly to employer hostedUrl",
+        refresh_frequency="6h",
+        fields_available=["id", "text", "categories.location", "categories.allLocations", "categories.commitment", "workplaceType", "country", "createdAt", "hostedUrl", "descriptionPlain"],
+        baseline_reliability=0.94,
+    )
+
+    DEFAULT_COMPANIES = [
+        ("mindtickle", "Mindtickle"),
+        ("cred", "CRED"),
+        ("meesho", "Meesho"),
+        ("zeta", "Zeta"),
+        ("paytm", "Paytm"),
+    ]
+
+    async def collect(self, client: httpx.AsyncClient) -> SourceFetchResult:
+        t0 = time.monotonic()
+        opportunities: List[Dict[str, Any]] = []
+        board_errors: List[str] = []
+        boards_ok = 0
+
+        async def _fetch_company(slug: str, company_name: str):
+            url = f"https://api.lever.co/v0/postings/{slug}"
+            res = await fetch_json_with_retry(
+                client,
+                url,
+                f"{self.metadata.source_id}:{slug}",
+                timeout_seconds=15.0,
+                min_interval_seconds=0.1,
+            )
+            return slug, company_name, res
+
+        company_results = await asyncio.gather(
+            *[_fetch_company(slug, comp) for slug, comp in self.DEFAULT_COMPANIES]
+        )
+
+        for slug, company_name, res in company_results:
+            if not res["ok"]:
+                board_errors.append(f"{slug}: {res.get('error')}")
+                continue
+            boards_ok += 1
+            jobs = res["data"] if isinstance(res["data"], list) else []
+            for item in jobs:
+                if not isinstance(item, dict):
+                    continue
+                cats = item.get("categories") if isinstance(item.get("categories"), dict) else {}
+                all_locs = cats.get("allLocations") if isinstance(cats.get("allLocations"), list) else []
+                primary_loc = cats.get("location") or ""
+                loc_str = ", ".join(str(x).strip() for x in all_locs if x) if all_locs else primary_loc
+                title = item.get("text") or ""
+                desc = (item.get("descriptionPlain") or "")[:500]
+                geo = classify_location(
+                    raw_location=loc_str,
+                    raw_country=item.get("country"),
+                    workplace_type=item.get("workplaceType"),
+                    title=title,
+                    description=desc,
+                )
+                if not geo["india_eligible"]:
+                    continue
+                opportunities.append({
+                    "external_id": f"{slug}:{item.get('id') or item.get('hostedUrl')}",
+                    "title": title,
+                    "organization": company_name,
+                    "location": loc_str,
+                    "country": item.get("country") or "IN",
+                    "workplace_type": item.get("workplaceType"),
+                    "job_type": cats.get("commitment") or "Full-time",
+                    "category": cats.get("department") or cats.get("team"),
+                    "description": desc,
+                    "original_url": item.get("hostedUrl") or item.get("applyUrl"),
+                    "published_at": item.get("createdAt"),
+                })
+
+        latency = int((time.monotonic() - t0) * 1000)
+        if boards_ok == 0:
+            return SourceFetchResult(
+                source_id=self.metadata.source_id,
+                source_name=self.metadata.source_name,
+                source_type=self.metadata.source_type,
+                status="failed",
+                error_message="; ".join(board_errors[:3]) or "All boards failed",
+                latency_ms=latency,
+            )
+        return SourceFetchResult(
+            source_id=self.metadata.source_id,
+            source_name=self.metadata.source_name,
+            source_type=self.metadata.source_type,
+            status="partial" if board_errors else "success",
+            opportunities=opportunities,
+            error_message="; ".join(board_errors[:3]) if board_errors else None,
+            http_status=200,
+            latency_ms=latency,
+        )
+
+
 def get_registered_sources() -> List[BaseIntelligenceSource]:
     """Return all documented Career Intelligence Engine data sources."""
     return [
+        IndianGreenhouseBoardsSource(),
+        IndianLeverBoardsSource(),
+        JobicySource(),
         RemotiveSource(),
         ArbeitnowSource(),
-        JobicySource(),
         AdzunaSource(),
         USAJobsSource(),
         GitHubTrendingSource(),

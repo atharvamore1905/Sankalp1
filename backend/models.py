@@ -223,6 +223,17 @@ class CareerOpportunityModel(BaseModel):
     normalized_title: str
     organization: str
     location: str = "Remote"
+    raw_location: Optional[str] = None
+    city: Optional[str] = None
+    primary_cities: List[str] = Field(default_factory=list)
+    state: Optional[str] = None
+    country: str = "Unknown"
+    country_code: Optional[str] = None
+    work_mode: str = "Unspecified"
+    india_eligible: bool = False
+    geo_tier: str = "unverified"
+    geo_score: int = 0
+    location_verified: bool = False
     job_type: str = "Full-time"
     required_skills: List[str] = Field(default_factory=list)
     experience_level: str = "Unspecified"

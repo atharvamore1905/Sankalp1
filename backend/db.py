@@ -162,6 +162,9 @@ async def init_db_indexes(database: AsyncIOMotorDatabase):
         await database.career_opportunities.create_index("opportunity_id", unique=True)
         await database.career_opportunities.create_index("dedupe_key")
         await database.career_opportunities.create_index([("expiration_status", 1), ("published_at", -1)])
+        await database.career_opportunities.create_index([("india_eligible", 1), ("geo_score", -1), ("published_at", -1)])
+        await database.career_opportunities.create_index("geo_tier")
+        await database.career_opportunities.create_index("city")
         await database.career_opportunities.create_index("required_skills")
         await database.career_opportunities.create_index("industry")
 

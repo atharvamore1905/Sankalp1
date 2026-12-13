@@ -38,8 +38,65 @@ from cie.normalization import (
 )
 from cie.sources import get_registered_sources, BaseIntelligenceSource, SourceFetchResult
 from cie.scoring_engine import recalculate_trends_and_history
+from cie.geo import classify_location, compute_opportunity_rank_score
 
 logger = logging.getLogger("sankalp.cie.engine")
+
+
+def ensure_opp_geo(opp: Dict[str, Any]) -> Dict[str, Any]:
+    """Ensure opportunity document has normalized geo metadata without losing raw location."""
+    if "geo_tier" in opp and "india_eligible" in opp and "geo_score" in opp:
+        return opp
+    geo = classify_location(
+        raw_location=opp.get("raw_location") or opp.get("location"),
+        raw_country=opp.get("country"),
+        workplace_type=opp.get("work_mode") if opp.get("work_mode") in ("Onsite", "Hybrid", "Remote") else None,
+        title=opp.get("title"),
+        description=opp.get("description_excerpt"),
+    )
+    return {**opp, **geo}
+
+
+def compute_geographic_summary(opps: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Compute counts across Tier 1 primary cities, India markets, and excluded listings."""
+    counts = {
+        "pune": 0,
+        "bengaluru": 0,
+        "mumbai": 0,
+        "maharashtra_other": 0,
+        "india_other": 0,
+        "remote_india": 0,
+        "tier_1_total": 0,
+        "india_eligible_total": 0,
+        "excluded_international": 0,
+        "excluded_unverified": 0,
+    }
+    for raw_o in opps:
+        o = ensure_opp_geo(raw_o)
+        tier = o.get("geo_tier", "unverified")
+        pcities = set(o.get("primary_cities") or [])
+        if "Pune" in pcities:
+            counts["pune"] += 1
+        if "Bengaluru" in pcities:
+            counts["bengaluru"] += 1
+        if "Mumbai" in pcities:
+            counts["mumbai"] += 1
+
+        if o.get("india_eligible"):
+            counts["india_eligible_total"] += 1
+            if tier == "tier_1_primary":
+                counts["tier_1_total"] += 1
+            elif tier == "tier_2_maharashtra":
+                counts["maharashtra_other"] += 1
+            elif tier == "tier_2_india":
+                counts["india_other"] += 1
+            elif tier == "tier_3_india_remote":
+                counts["remote_india"] += 1
+        elif tier == "international":
+            counts["excluded_international"] += 1
+        else:
+            counts["excluded_unverified"] += 1
+    return counts
 
 _cie_local_lock = asyncio.Lock()
 LEASE_ID = "cie_ingestion_lease"
@@ -219,7 +276,7 @@ async def run_career_intelligence_ingestion(
                     )
                 async with sem:
                     try:
-                        return await asyncio.wait_for(src.collect(client), timeout=35.0)
+                        return await asyncio.wait_for(src.collect(client), timeout=55.0)
                     except Exception as exc:
                         return SourceFetchResult(
                             source_id=src.metadata.source_id,
@@ -439,18 +496,54 @@ async def run_career_intelligence_ingestion(
                     records_collected += len(res.skill_signals)
                     all_skill_signals.extend(res.skill_signals)
 
-            # Expiration sweep across stored opportunities
-            stored_opps = await database.career_opportunities.find({}, {"_id": 0, "opportunity_id": 1, "published_at": 1, "expires_at": 1, "expiration_status": 1}).to_list(2000)
+            # Expiration + legacy geo classification sweep across stored opportunities
+            stored_opps = await database.career_opportunities.find(
+                {},
+                {
+                    "_id": 0,
+                    "opportunity_id": 1,
+                    "published_at": 1,
+                    "expires_at": 1,
+                    "expiration_status": 1,
+                    "geo_tier": 1,
+                    "india_eligible": 1,
+                    "location": 1,
+                    "raw_location": 1,
+                    "country": 1,
+                    "work_mode": 1,
+                    "title": 1,
+                    "description_excerpt": 1,
+                },
+            ).to_list(2000)
+            active_for_summary: List[Dict[str, Any]] = []
             for sopp in stored_opps:
+                patch_fields: Dict[str, Any] = {}
                 pub_dt = parse_verified_date(sopp.get("published_at"))
                 exp_dt = parse_verified_date(sopp.get("expires_at"))
+                new_exp_status = sopp.get("expiration_status")
                 if pub_dt:
                     new_exp_status = compute_expiration_status(pub_dt, exp_dt)
                     if new_exp_status != sopp.get("expiration_status"):
-                        await database.career_opportunities.update_one(
-                            {"opportunity_id": sopp["opportunity_id"]},
-                            {"$set": {"expiration_status": new_exp_status}},
-                        )
+                        patch_fields["expiration_status"] = new_exp_status
+                if "geo_tier" not in sopp or "india_eligible" not in sopp or "geo_score" not in sopp:
+                    geo = classify_location(
+                        raw_location=sopp.get("raw_location") or sopp.get("location"),
+                        raw_country=sopp.get("country"),
+                        workplace_type=sopp.get("work_mode") if sopp.get("work_mode") in ("Onsite", "Hybrid", "Remote") else None,
+                        title=sopp.get("title"),
+                        description=sopp.get("description_excerpt"),
+                    )
+                    patch_fields.update(geo)
+                    sopp = {**sopp, **geo}
+                if patch_fields:
+                    await database.career_opportunities.update_one(
+                        {"opportunity_id": sopp["opportunity_id"]},
+                        {"$set": patch_fields},
+                    )
+                if new_exp_status != "expired":
+                    active_for_summary.append(sopp)
+
+            geo_distribution = compute_geographic_summary(active_for_summary)
 
             # Recalculate explainable trend scores & daily history snapshots
             trend_summary = await recalculate_trends_and_history(
@@ -487,6 +580,7 @@ async def run_career_intelligence_ingestion(
                 "errors": errors,
                 "trend_calculation_status": trend_summary.get("status", "completed"),
                 "trend_summary": trend_summary,
+                "geo_distribution": geo_distribution,
                 "duration_ms": duration_ms,
             }
             run_doc.update(run_update)
@@ -643,6 +737,19 @@ async def get_intelligence_overview(db: Any = None) -> Dict[str, Any]:
         reverse=True,
     )
 
+    enriched_active = [ensure_opp_geo(o) for o in active_opps]
+    geo_summary = compute_geographic_summary(enriched_active)
+    indian_opps = [o for o in enriched_active if o.get("india_eligible")]
+    indian_opps.sort(
+        key=lambda o: (
+            1 if o.get("geo_tier") == "tier_1_primary" else 0,
+            compute_opportunity_rank_score(o),
+        ),
+        reverse=True,
+    )
+    tier1_opps = [o for o in indian_opps if o.get("geo_tier") == "tier_1_primary"]
+    recent_opps = tier1_opps[:9] if len(tier1_opps) >= 9 else indian_opps[:9]
+
     freshness = compute_freshness_metadata(sources, runs)
 
     return {
@@ -651,14 +758,16 @@ async def get_intelligence_overview(db: Any = None) -> Dict[str, Any]:
         "summary": {
             "trending_skills_count": len([t for t in trends if t.get("current_score") is not None]),
             "tracked_skills_total": len(trends),
-            "active_opportunities_count": len(active_opps),
+            "active_opportunities_count": len(indian_opps),
+            "primary_cities_count": geo_summary["tier_1_total"],
             "learning_resources_count": len(resources),
             "emerging_roles_count": len(roles),
             "highlights_count": len(highlights),
         },
+        "geographic_summary": geo_summary,
         "top_trending_skills": trends_sorted[:12],
         "emerging_roles": roles[:10],
-        "recent_opportunities": active_opps[:9],
+        "recent_opportunities": recent_opps,
         "highlights": highlights[:8],
     }
 
@@ -703,11 +812,15 @@ async def get_skill_intelligence_detail(skill_identifier: str, db: Any = None) -
             trend_doc = await database.skill_trends.find_one({"skill_id": slug}, {"_id": 0})
             career_skill_doc = await database.career_skills.find_one({"skill_id": slug}, {"_id": 0})
             all_opps = await database.career_opportunities.find({}, {"_id": 0}).sort("published_at", -1).to_list(500)
-            matching_opps = [
-                o for o in all_opps
+            skill_opps = [
+                ensure_opp_geo(o) for o in all_opps
                 if o.get("expiration_status") != "expired"
                 and any(normalize_skill_name(rs)[0] == slug for rs in o.get("required_skills", []))
-            ][:12]
+            ]
+            india_skill_opps = [o for o in skill_opps if o.get("india_eligible")]
+            selected_skill_opps = india_skill_opps if india_skill_opps else [o for o in skill_opps if o.get("geo_tier") != "international"]
+            selected_skill_opps.sort(key=lambda o: compute_opportunity_rank_score(o, skill_query=canon_name), reverse=True)
+            matching_opps = selected_skill_opps[:12]
 
             all_res = await database.learning_resources.find({}, {"_id": 0}).to_list(300)
             matching_resources = [

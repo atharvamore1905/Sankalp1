@@ -52,6 +52,7 @@ from migration import run_data_migration
 from demo import SAMPLE_DEMO_PROFILE, SAMPLE_DEMO_GOALS, DemoSessionManager
 from rate_limit import rate_limiter
 from cie.normalization import normalize_skill_name, parse_verified_date
+from cie.geo import compute_opportunity_rank_score
 from cie.engine import (
     run_career_intelligence_ingestion,
     get_intelligence_overview,
@@ -59,6 +60,8 @@ from cie.engine import (
     get_market_signal_lookup,
     sync_source_registry,
     compute_freshness_metadata,
+    ensure_opp_geo,
+    compute_geographic_summary,
 )
 
 load_dotenv(ROOT_DIR / '.env')
@@ -1523,12 +1526,14 @@ async def match_skills_to_jobs(
     skills_signals = market_lookup.get("skills", {})
     roles_signals = market_lookup.get("roles", {})
 
-    # Count live opportunity evidence per role/industry from CIE
+    # Count live India-relevant opportunity evidence per role/industry from CIE
     live_opps: List[Dict[str, Any]] = []
     if db is not None and getattr(db, "career_opportunities", None) is not None:
         try:
             all_opps = await db.career_opportunities.find({}, {"_id": 0}).to_list(500)
-            live_opps = [o for o in all_opps if o.get("expiration_status") != "expired"]
+            enriched = [ensure_opp_geo(o) for o in all_opps if o.get("expiration_status") != "expired"]
+            india_opps = [o for o in enriched if o.get("india_eligible")]
+            live_opps = india_opps if india_opps else [o for o in enriched if o.get("geo_tier") != "international"]
         except Exception:
             live_opps = []
 
@@ -1648,9 +1653,14 @@ async def get_career_insights(days: int = Query(default=30, ge=7, le=365)):
         reverse=True,
     )
 
-    # Live industry distribution from real career_opportunities
+    # Live industry & geographic distribution from real career_opportunities
+    enriched_opps = [ensure_opp_geo(o) for o in live_opps]
+    india_opps = [o for o in enriched_opps if o.get("india_eligible")]
+    opps_for_industry = india_opps if india_opps else [o for o in enriched_opps if o.get("geo_tier") != "international"]
+    geo_distribution = compute_geographic_summary(enriched_opps)
+
     industry_counts: Dict[str, int] = {}
-    for opp in live_opps:
+    for opp in opps_for_industry:
         ind = opp.get("industry") or "Software Engineering"
         industry_counts[ind] = industry_counts.get(ind, 0) + 1
 
@@ -1692,8 +1702,10 @@ async def get_career_insights(days: int = Query(default=30, ge=7, le=365)):
         "last_updated": freshness.get("last_successful_update") or utc_now().isoformat(),
         "source": "mongodb_cie_and_catalog" if scored_trends else "mongodb_live_catalog",
         "cie_analytics": {
-            "available": len(scored_trends) > 0 or len(live_opps) > 0,
-            "active_opportunities_count": len(live_opps),
+            "available": len(scored_trends) > 0 or len(india_opps) > 0 or len(live_opps) > 0,
+            "active_opportunities_count": len(india_opps),
+            "total_stored_opportunities_count": len(live_opps),
+            "geographic_distribution": geo_distribution,
             "scored_skills_count": len(scored_trends),
             "top_scored_skills": scored_trends[:12],
             "industry_distribution": [
@@ -2661,6 +2673,8 @@ async def intelligence_opportunities(
     skill: Optional[str] = Query(default=None, max_length=80),
     experience_level: Optional[str] = Query(default=None, max_length=40),
     job_type: Optional[str] = Query(default=None, max_length=40),
+    work_mode: Optional[str] = Query(default=None, max_length=40),
+    location_filter: Optional[str] = Query(default="default", max_length=40),
     location: Optional[str] = Query(default=None, max_length=80),
     days: Optional[int] = Query(default=None, ge=1, le=90),
     search: Optional[str] = Query(default=None, max_length=100),
@@ -2669,47 +2683,151 @@ async def intelligence_opportunities(
 ):
     await rate_limiter.enforce(request, "cie_read", limit=60, window_seconds=60)
     if db is None or getattr(db, "career_opportunities", None) is None:
-        return {"items": [], "total": 0, "page": page, "limit": limit, "total_pages": 0}
+        return {
+            "items": [],
+            "total": 0,
+            "page": page,
+            "limit": limit,
+            "total_pages": 0,
+            "location_filter": location_filter or "default",
+            "fallback_applied": False,
+            "feed_notice": None,
+            "geo_summary": compute_geographic_summary([]),
+        }
 
     try:
         all_opps = await db.career_opportunities.find({}, {"_id": 0}).sort("published_at", -1).to_list(1000)
     except Exception as exc:
         logger.warning(f"Opportunities DB fallback: {type(exc).__name__}")
-        return {"items": [], "total": 0, "page": page, "limit": limit, "total_pages": 0}
-    # Filter expired listings & unverified URLs
-    filtered = [o for o in all_opps if o.get("expiration_status") != "expired" and o.get("original_url") and o.get("source_id")]
+        return {
+            "items": [],
+            "total": 0,
+            "page": page,
+            "limit": limit,
+            "total_pages": 0,
+            "location_filter": location_filter or "default",
+            "fallback_applied": False,
+            "feed_notice": None,
+            "geo_summary": compute_geographic_summary([]),
+        }
 
+    # Filter expired listings & unverified URLs, then normalize geo metadata
+    valid_opps = [
+        ensure_opp_geo(o)
+        for o in all_opps
+        if o.get("expiration_status") != "expired" and o.get("original_url") and o.get("source_id")
+    ]
+    geo_summary = compute_geographic_summary(valid_opps)
+
+    # Map optional legacy ?location= param into location_filter or substring match
+    loc_filter_key = (location_filter or "default").strip().lower()
+    if location and location.strip().lower() != "all" and loc_filter_key == "default":
+        loc_low = location.strip().lower()
+        if "pune" in loc_low:
+            loc_filter_key = "pune"
+        elif "bengaluru" in loc_low or "bangalore" in loc_low:
+            loc_filter_key = "bengaluru"
+        elif "mumbai" in loc_low:
+            loc_filter_key = "mumbai"
+        elif "maharashtra" in loc_low:
+            loc_filter_key = "maharashtra"
+        elif "remote" in loc_low:
+            loc_filter_key = "remote_india"
+        elif "india" in loc_low:
+            loc_filter_key = "all_india"
+
+    # Apply common non-geographic filters first (for clean Tier 1 -> India fallback evaluation)
+    base = valid_opps
     if industry and industry.lower() != "all":
-        filtered = [o for o in filtered if industry.lower() in o.get("industry", "").lower()]
+        base = [o for o in base if industry.lower() in o.get("industry", "").lower()]
     if skill:
         slug, canon, _ = normalize_skill_name(skill)
-        filtered = [
-            o for o in filtered
+        base = [
+            o for o in base
             if any(normalize_skill_name(rs)[0] == slug or canon.lower() in rs.lower() for rs in o.get("required_skills", []))
         ]
     if experience_level and experience_level.lower() != "all":
-        filtered = [o for o in filtered if o.get("experience_level", "").lower() == experience_level.lower()]
+        base = [o for o in base if o.get("experience_level", "").lower() == experience_level.lower()]
     if job_type and job_type.lower() != "all":
-        filtered = [o for o in filtered if job_type.lower() in o.get("job_type", "").lower()]
-    if location and location.lower() != "all":
-        filtered = [o for o in filtered if location.lower() in o.get("location", "").lower()]
+        base = [o for o in base if job_type.lower() in o.get("job_type", "").lower()]
+    if work_mode and work_mode.lower() != "all":
+        base = [o for o in base if o.get("work_mode", "").lower() == work_mode.lower()]
+    if location and location.strip().lower() != "all" and loc_filter_key not in ("pune", "bengaluru", "mumbai", "maharashtra", "remote_india", "all_india"):
+        loc_sub = location.strip().lower()
+        base = [o for o in base if loc_sub in o.get("location", "").lower() or loc_sub in (o.get("city") or "").lower()]
     if days is not None:
         cutoff = utc_now() - timedelta(days=days)
         kept = []
-        for o in filtered:
+        for o in base:
             pdt = parse_verified_date(o.get("published_at"))
             if pdt and pdt >= cutoff:
                 kept.append(o)
-        filtered = kept
+        base = kept
     if search:
         q = search.strip().lower()
-        filtered = [
-            o for o in filtered
+        base = [
+            o for o in base
             if q in o.get("title", "").lower()
             or q in o.get("organization", "").lower()
             or q in o.get("industry", "").lower()
+            or q in (o.get("city") or "").lower()
             or any(q in rs.lower() for rs in o.get("required_skills", []))
         ]
+
+    # Geographic filtering (never expose international-only positions in primary/India feeds)
+    fallback_applied = False
+    feed_notice: Optional[str] = None
+
+    if loc_filter_key == "pune":
+        filtered = [o for o in base if "Pune" in (o.get("primary_cities") or []) or o.get("city") == "Pune"]
+    elif loc_filter_key == "bengaluru":
+        filtered = [o for o in base if "Bengaluru" in (o.get("primary_cities") or []) or o.get("city") == "Bengaluru"]
+    elif loc_filter_key == "mumbai":
+        filtered = [o for o in base if "Mumbai" in (o.get("primary_cities") or []) or o.get("city") == "Mumbai"]
+    elif loc_filter_key == "maharashtra":
+        filtered = [
+            o for o in base
+            if o.get("india_eligible") and (
+                o.get("state") == "Maharashtra"
+                or o.get("geo_tier") == "tier_2_maharashtra"
+                or "Pune" in (o.get("primary_cities") or [])
+                or "Mumbai" in (o.get("primary_cities") or [])
+            )
+        ]
+    elif loc_filter_key == "remote_india":
+        filtered = [
+            o for o in base
+            if o.get("india_eligible") and (
+                o.get("work_mode") == "Remote"
+                or o.get("geo_tier") == "tier_3_india_remote"
+            )
+        ]
+    elif loc_filter_key == "all_india":
+        filtered = [o for o in base if o.get("india_eligible")]
+    elif loc_filter_key == "include_unverified":
+        filtered = [o for o in base if o.get("geo_tier") != "international"]
+    else:
+        # Default feed: Prioritize Tier 1 (Pune, Bengaluru, Mumbai); supplement with other India & India-remote if < 12
+        tier1 = [o for o in base if o.get("geo_tier") == "tier_1_primary"]
+        if len(tier1) >= 12:
+            filtered = tier1
+        else:
+            secondary_and_remote = [
+                o for o in base
+                if o.get("india_eligible") and o.get("geo_tier") != "tier_1_primary"
+            ]
+            filtered = tier1 + secondary_and_remote
+            if secondary_and_remote and len(tier1) < 12:
+                fallback_applied = True
+                feed_notice = (
+                    f"Showing {len(tier1)} Pune, Bengaluru & Mumbai openings first, plus "
+                    f"{len(secondary_and_remote)} secondary Indian & India-eligible remote roles."
+                )
+
+    filtered.sort(
+        key=lambda o: compute_opportunity_rank_score(o, search_query=search, skill_query=skill),
+        reverse=True,
+    )
 
     total = len(filtered)
     start = (page - 1) * limit
@@ -2719,6 +2837,10 @@ async def intelligence_opportunities(
         "page": page,
         "limit": limit,
         "total_pages": (total + limit - 1) // limit if total else 0,
+        "location_filter": loc_filter_key,
+        "fallback_applied": fallback_applied,
+        "feed_notice": feed_notice,
+        "geo_summary": geo_summary,
     }
 
 
@@ -2776,7 +2898,7 @@ async def intelligence_resources(
 @api_router.get("/intelligence/trends/history")
 async def intelligence_trends_history(
     request: Request,
-    entity_type: Optional[Literal["skill", "industry", "role"]] = Query(default="skill"),
+    entity_type: Optional[Literal["skill", "industry", "role", "market_geo"]] = Query(default="skill"),
     entity_id: Optional[str] = Query(default=None, max_length=80),
     days: int = Query(default=30, ge=1, le=365),
 ):

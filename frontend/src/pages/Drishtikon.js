@@ -122,6 +122,7 @@ const Drishtikon = () => {
   const statusBreakdown = cie.status_breakdown || {};
   const confidenceBreakdown = cie.confidence_breakdown || {};
   const sourceCoverage = cie.source_coverage || {};
+  const geoDist = cie.geographic_distribution || {};
 
   return (
     <div className={wrapperClass} data-testid="drishtikon-page">
@@ -313,6 +314,35 @@ const Drishtikon = () => {
                   </div>
                 ))}
               </div>
+            </div>
+
+            <div className="space-y-2.5 border-t border-[#E1E5E2] pt-4">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-[#667477]">
+                Indian Market Coverage
+              </h3>
+              <div className="grid grid-cols-2 gap-2 text-xs" data-testid="drishtikon-geo-section">
+                <div className="flex items-center justify-between rounded-lg bg-[#FAF8F3] px-3 py-2">
+                  <span className="font-medium text-[#021227]">Pune</span>
+                  <span className="font-bold text-[#0D7377] tabular-nums">{geoDist.pune ?? 0}</span>
+                </div>
+                <div className="flex items-center justify-between rounded-lg bg-[#FAF8F3] px-3 py-2">
+                  <span className="font-medium text-[#021227]">Bengaluru</span>
+                  <span className="font-bold text-[#0D7377] tabular-nums">{geoDist.bengaluru ?? 0}</span>
+                </div>
+                <div className="flex items-center justify-between rounded-lg bg-[#FAF8F3] px-3 py-2">
+                  <span className="font-medium text-[#021227]">Mumbai</span>
+                  <span className="font-bold text-[#0D7377] tabular-nums">{geoDist.mumbai ?? 0}</span>
+                </div>
+                <div className="flex items-center justify-between rounded-lg bg-[#FAF8F3] px-3 py-2">
+                  <span className="font-medium text-[#021227]">Remote (India)</span>
+                  <span className="font-bold text-[#021227] tabular-nums">{geoDist.remote_india ?? 0}</span>
+                </div>
+              </div>
+              {geoDist.excluded_international > 0 && (
+                <p className="text-[11px] text-[#667477]">
+                  {geoDist.excluded_international} non-India listings excluded from the primary career feed.
+                </p>
+              )}
             </div>
 
             <div className="space-y-2.5 border-t border-[#E1E5E2] pt-4">

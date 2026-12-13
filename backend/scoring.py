@@ -253,6 +253,8 @@ async def evaluate_career_recommendations(
 
         role_sig = roles_signals_map.get(job.get("job_title", "").lower())
         live_opp_count = role_sig.get("opportunity_count", 0) if role_sig else 0
+        primary_city_count = role_sig.get("primary_city_count", 0) if role_sig else 0
+        top_role_cities = role_sig.get("top_cities", []) if role_sig else []
         avg_market_skill_score = round(sum(skill_scores_found) / len(skill_scores_found), 1) if skill_scores_found else None
 
         # Suggest learning sequence prioritizing missing skills with strongest market signals
@@ -302,10 +304,15 @@ async def evaluate_career_recommendations(
             reasons.append("directly reflects your stated aspirations")
 
         if market_available:
+            city_note = ""
+            if preferred_city and top_role_cities and any(preferred_city.strip().lower() in c.lower() for c in top_role_cities):
+                city_note = f" including active demand in {preferred_city.strip()}"
+            elif primary_city_count:
+                city_note = f" ({primary_city_count} in Pune/Bengaluru/Mumbai)"
             evidence_summary = (
-                f"{len(in_demand_skills)} required skills show active CIE demand signals"
+                f"{len(in_demand_skills)} required skills show active Indian CIE demand signals"
                 + (f" (avg market score {avg_market_skill_score}/100)" if avg_market_skill_score else "")
-                + (f"; {live_opp_count} matching live listings observed." if live_opp_count else ".")
+                + (f"; {live_opp_count} matching Indian listings observed{city_note}." if live_opp_count else ".")
             )
         else:
             evidence_summary = (
