@@ -87,7 +87,7 @@ const Jigyasa = () => {
   const [jobTypeFilter, setJobTypeFilter] = useState("all");
   const [workModeFilter, setWorkModeFilter] = useState("all");
   const [locationFilter, setLocationFilter] = useState("pune");
-  const [daysFilter, setDaysFilter] = useState("30");
+  const [daysFilter, setDaysFilter] = useState("45");
   const [freeOnlyFilter, setFreeOnlyFilter] = useState(false);
 
   // Intelligence & Catalog state

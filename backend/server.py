@@ -2786,28 +2786,34 @@ async def intelligence_opportunities(
     feed_notice: Optional[str] = None
     rank_target_city = "pune"
 
-    if loc_filter_key == "mumbai":
-        rank_target_city = "mumbai"
-        filtered = [o for o in base if matches_city(o, "Mumbai")]
-    elif loc_filter_key == "bengaluru":
-        rank_target_city = "bengaluru"
-        filtered = [o for o in base if matches_city(o, "Bengaluru")]
-    elif loc_filter_key == "hyderabad":
-        rank_target_city = "hyderabad"
-        filtered = [o for o in base if matches_city(o, "Hyderabad")]
-    elif loc_filter_key == "include_unverified":
-        filtered = [o for o in base if o.get("geo_tier") != "international"]
-    elif loc_filter_key == "all_india":
-        filtered = [o for o in base if o.get("india_eligible")]
-    else:
-        # Primary Market: Pune (default)
+    if loc_filter_key not in ("mumbai", "bengaluru", "hyderabad", "include_unverified", "all_india"):
         loc_filter_key = "pune"
+
+    if loc_filter_key == "pune":
         rank_target_city = "pune"
         pune_opps = [o for o in base if matches_city(o, "Pune")]
         eligible_remote_opps = [
             o for o in base
             if not matches_city(o, "Pune") and is_india_wide_remote(o)
         ]
+        pune_opps.sort(
+            key=lambda o: compute_opportunity_rank_score(
+                o,
+                search_query=search,
+                skill_query=skill,
+                target_city="pune",
+            ),
+            reverse=True,
+        )
+        eligible_remote_opps.sort(
+            key=lambda o: compute_opportunity_rank_score(
+                o,
+                search_query=search,
+                skill_query=skill,
+                target_city="pune",
+            ),
+            reverse=True,
+        )
         filtered = pune_opps + eligible_remote_opps
         if eligible_remote_opps:
             fallback_applied = True
@@ -2815,16 +2821,30 @@ async def intelligence_opportunities(
                 f"Showing {len(pune_opps)} Pune-based openings first, plus "
                 f"{len(eligible_remote_opps)} India-wide remote opportunities open to Pune candidates."
             )
+    else:
+        if loc_filter_key == "mumbai":
+            rank_target_city = "mumbai"
+            filtered = [o for o in base if matches_city(o, "Mumbai")]
+        elif loc_filter_key == "bengaluru":
+            rank_target_city = "bengaluru"
+            filtered = [o for o in base if matches_city(o, "Bengaluru")]
+        elif loc_filter_key == "hyderabad":
+            rank_target_city = "hyderabad"
+            filtered = [o for o in base if matches_city(o, "Hyderabad")]
+        elif loc_filter_key == "include_unverified":
+            filtered = [o for o in base if o.get("geo_tier") != "international"]
+        else:
+            filtered = [o for o in base if o.get("india_eligible")]
 
-    filtered.sort(
-        key=lambda o: compute_opportunity_rank_score(
-            o,
-            search_query=search,
-            skill_query=skill,
-            target_city=rank_target_city,
-        ),
-        reverse=True,
-    )
+        filtered.sort(
+            key=lambda o: compute_opportunity_rank_score(
+                o,
+                search_query=search,
+                skill_query=skill,
+                target_city=rank_target_city,
+            ),
+            reverse=True,
+        )
 
     total = len(filtered)
     start = (page - 1) * limit
