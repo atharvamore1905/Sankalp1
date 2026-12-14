@@ -10,7 +10,6 @@ import {
   MapPin,
   Clock,
   ArrowRight,
-  ArrowUpRight,
   TrendingUp,
   TrendingDown,
   Minus,
@@ -92,7 +91,6 @@ const Jigyasa = () => {
   const [freeOnlyFilter, setFreeOnlyFilter] = useState(false);
 
   // Intelligence & Catalog state
-  const [overview, setOverview] = useState(null);
   const [trendingSkills, setTrendingSkills] = useState([]);
   const [catalogSkills, setCatalogSkills] = useState([]);
   const [opportunities, setOpportunities] = useState([]);
@@ -130,7 +128,6 @@ const Jigyasa = () => {
   const fetchOverview = async () => {
     try {
       const res = await axios.get(`${API}/intelligence/overview`);
-      setOverview(res.data);
       if (res.data?.freshness) setFreshness(res.data.freshness);
       if (res.data?.geographic_summary) setGeoSummary(res.data.geographic_summary);
     } catch {
@@ -311,8 +308,6 @@ const Jigyasa = () => {
 
   const wrapperClass = user ? "space-y-6" : "container-shell py-8 space-y-6";
 
-  const highlights = overview?.highlights || [];
-
   return (
     <div className={wrapperClass} data-testid="jigyasa-page">
       <PageHeader
@@ -324,63 +319,6 @@ const Jigyasa = () => {
 
       {/* Freshness & Source Coverage Notice */}
       <FreshnessBanner freshness={freshness} />
-
-      {/* Career Intelligence Highlights */}
-      {highlights.length > 0 && (
-        <section
-          aria-label="Career intelligence highlights"
-          className="surface-card p-5 space-y-3"
-          data-testid="jigyasa-highlights"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <span className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#0D7377]">
-                Market Signals
-              </span>
-              <h2 className="font-display text-lg font-bold text-[#021227]">
-                Career Intelligence Highlights
-              </h2>
-            </div>
-            <span className="text-xs text-[#667477]">
-              Backed by {overview?.summary?.active_opportunities_count ?? 0} active listings &amp;{" "}
-              {overview?.summary?.trending_skills_count ?? 0} scored skills
-            </span>
-          </div>
-
-          <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-3">
-            {highlights.slice(0, 3).map((hl) => (
-              <article
-                key={hl.signal_id}
-                className="flex flex-col justify-between rounded-xl border border-[#E1E5E2] bg-[#FAF8F3] p-4"
-              >
-                <div>
-                  <div className="flex items-center justify-between gap-2">
-                    <StatusBadge variant="teal" icon={TrendingUp}>
-                      {(hl.signal_type || "signal").replace(/_/g, " ")}
-                    </StatusBadge>
-                    <span className="text-[11px] text-[#667477]">{hl.source_name}</span>
-                  </div>
-                  <h3 className="mt-2 font-sans text-sm font-semibold text-[#021227]">
-                    {hl.title}
-                  </h3>
-                  <p className="mt-1 line-clamp-2 text-xs text-[#667477]">{hl.summary}</p>
-                </div>
-                {hl.original_url && isSafeHttpUrl(hl.original_url) && (
-                  <a
-                    href={hl.original_url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="mt-3 inline-flex items-center gap-1 text-xs font-semibold text-[#0D7377] hover:underline"
-                  >
-                    <span>Source reference</span>
-                    <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
-                  </a>
-                )}
-              </article>
-            ))}
-          </div>
-        </section>
-      )}
 
       {/* Search, Filters & Tabs */}
       <div className="surface-card p-4 sm:p-5 space-y-4">
