@@ -197,6 +197,7 @@ async def evaluate_career_recommendations(
     market_lookup = await get_market_signal_lookup(db=db)
 
     E = calculate_academic_eligibility(marks_10th, marks_12th, gpa, backlogs)
+    effective_preferred_city = preferred_city.strip() if preferred_city and preferred_city.strip() else "Pune"
     user_skills_list = user_skills or []
     user_skills_norm = _canonical_skill_set(user_skills_list)
 
@@ -229,7 +230,7 @@ async def evaluate_career_recommendations(
         S_pos = calculate_skill_possession_score(user_skills_list, req_skills)
         S_course = calculate_course_coverage_score(missing, budget_courses)
         I = calculate_interest_score(domain, job, interest_mappings)
-        L = calculate_location_score(preferred_city, job.get("city", []))
+        L = calculate_location_score(effective_preferred_city, job.get("city", []))
 
         # Margadarshak deterministic personal suitability formula (preserved)
         career_score = (0.45 * S_pos) + (0.15 * S_course) + (0.15 * E) + (0.15 * I) + (0.10 * L)
@@ -305,8 +306,8 @@ async def evaluate_career_recommendations(
 
         if market_available:
             city_note = ""
-            if preferred_city and top_role_cities and any(preferred_city.strip().lower() in c.lower() for c in top_role_cities):
-                city_note = f" including active demand in {preferred_city.strip()}"
+            if effective_preferred_city and top_role_cities and any(effective_preferred_city.lower() in c.lower() for c in top_role_cities):
+                city_note = f" including active demand in {effective_preferred_city}"
             elif primary_city_count:
                 city_note = f" ({primary_city_count} in Pune/Bengaluru/Mumbai)"
             evidence_summary = (

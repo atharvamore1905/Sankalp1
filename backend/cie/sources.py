@@ -1003,6 +1003,7 @@ class IndianGreenhouseBoardsSource(BaseIntelligenceSource):
         ("druva", "Druva", True),
         ("pubmatic", "PubMatic", True),
         ("rubrik", "Rubrik", True),
+        ("zscaler", "Zscaler", False),
         ("mongodb", "MongoDB", False),
         ("datadog", "Datadog", False),
         ("databricks", "Databricks", False),

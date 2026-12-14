@@ -17,7 +17,7 @@ from typing import Dict, Any, List, Optional, Tuple
 # Primary Tier 1 cities & normalized variants
 _PRIMARY_CITY_VARIANTS: List[Tuple[re.Pattern, str, str, int]] = [
     (
-        re.compile(r"\b(pune|hinjewadi|kharadi|magarpatta|baner|wakad|pimpri[\s-]?chinchwad|pcmc)\b", re.IGNORECASE),
+        re.compile(r"\b(pune|poona|hinjewadi|kharadi|magarpatta|baner|wakad|pimpri[\s-]?chinchwad|pcmc)\b", re.IGNORECASE),
         "Pune",
         "Maharashtra",
         100,
@@ -35,6 +35,8 @@ _PRIMARY_CITY_VARIANTS: List[Tuple[re.Pattern, str, str, int]] = [
         90,
     ),
 ]
+
+FOCUS_CITY_ORDER = ("Pune", "Mumbai", "Bengaluru", "Hyderabad")
 
 # Tier 2a: Other Maharashtra cities
 _OTHER_MAHARASHTRA_PATTERNS: List[Tuple[re.Pattern, str]] = [
@@ -185,10 +187,22 @@ def classify_location(
         for pat, city_name, state_name, score in _PRIMARY_CITY_VARIANTS:
             if pat.search(title_clean):
                 matched_primary.append((city_name, state_name, score))
+        for pat, in_city, in_state in _OTHER_INDIA_CITY_PATTERNS:
+            if pat.search(title_clean):
+                matched_other_in.append((in_city, in_state))
         if not intl_codes:
             for pat, code in _INTERNATIONAL_PATTERNS:
                 if pat.search(title_clean):
                     intl_codes.append(code)
+
+    # Track all target focus cities present across segments (Pune, Mumbai, Bengaluru, Hyderabad)
+    tracked_cities: List[str] = []
+    for cname, _, _ in matched_primary:
+        if cname not in tracked_cities:
+            tracked_cities.append(cname)
+    for in_city, _ in matched_other_in:
+        if in_city == "Hyderabad" and "Hyderabad" not in tracked_cities:
+            tracked_cities.append("Hyderabad")
 
     # Case 1: Tier 1 Primary Cities (Pune > Bengaluru > Mumbai)
     if matched_primary:
@@ -196,7 +210,8 @@ def classify_location(
         matched_primary.sort(key=lambda x: x[2], reverse=True)
         top_city, top_state, top_score = matched_primary[0]
         cities_list = list(dict.fromkeys([c for c, _, _ in matched_primary]))
-        display_loc = f"{top_city}, {top_state}" if len(cities_list) == 1 else f"{', '.join(cities_list)}, India"
+        display_cities = tracked_cities if tracked_cities else cities_list
+        display_loc = f"{top_city}, {top_state}" if len(display_cities) == 1 else f"{', '.join(display_cities)}, India"
         if work_mode == "Remote":
             display_loc = f"{top_city} (Remote)"
         elif work_mode == "Hybrid":
@@ -206,6 +221,7 @@ def classify_location(
             "location": display_loc,
             "city": top_city,
             "primary_cities": cities_list,
+            "tracked_cities": tracked_cities,
             "state": top_state,
             "country": "India",
             "country_code": "IN",
@@ -224,6 +240,7 @@ def classify_location(
             "location": f"{mh_city}, Maharashtra" if mh_city != "Maharashtra" else "Maharashtra, India",
             "city": mh_city if mh_city != "Maharashtra" else None,
             "primary_cities": [],
+            "tracked_cities": tracked_cities,
             "state": "Maharashtra",
             "country": "India",
             "country_code": "IN",
@@ -242,6 +259,7 @@ def classify_location(
             "location": f"{in_city}, {in_state}",
             "city": in_city,
             "primary_cities": [],
+            "tracked_cities": tracked_cities,
             "state": in_state,
             "country": "India",
             "country_code": "IN",
@@ -260,6 +278,7 @@ def classify_location(
             "location": "Remote (India)" if is_remote else ("Hybrid (India)" if work_mode == "Hybrid" else "India"),
             "city": None,
             "primary_cities": [],
+            "tracked_cities": [],
             "state": None,
             "country": "India",
             "country_code": "IN",
@@ -281,6 +300,7 @@ def classify_location(
                 "location": "Remote (India-Eligible / Global)",
                 "city": None,
                 "primary_cities": [],
+                "tracked_cities": [],
                 "state": None,
                 "country": "Global",
                 "country_code": "GLOBAL",
@@ -298,6 +318,7 @@ def classify_location(
             "location": loc_clean or intl_codes[0],
             "city": None,
             "primary_cities": [],
+            "tracked_cities": [],
             "state": None,
             "country": "International",
             "country_code": intl_codes[0],
@@ -314,6 +335,7 @@ def classify_location(
         "location": loc_clean or "Location Unverified",
         "city": None,
         "primary_cities": [],
+        "tracked_cities": [],
         "state": None,
         "country": "Unknown",
         "country_code": None,
@@ -325,22 +347,115 @@ def classify_location(
     }
 
 
+def matches_city(opp: Dict[str, Any], city_name: str) -> bool:
+    """Return True if opportunity is genuinely located in the requested Indian city."""
+    target = city_name.strip().lower()
+    tracked = {c.lower() for c in (opp.get("tracked_cities") or [])}
+    primary = {c.lower() for c in (opp.get("primary_cities") or [])}
+    direct = (opp.get("city") or "").strip().lower()
+    return target in tracked or target in primary or direct == target
+
+
+def is_india_wide_remote(opp: Dict[str, Any]) -> bool:
+    """
+    True only for remote roles explicitly open across India (or India-eligible global remote)
+    without being pinned exclusively to a non-Pune Indian city.
+    """
+    return (
+        opp.get("india_eligible") is True
+        and opp.get("geo_tier") == "tier_3_india_remote"
+        and opp.get("work_mode") == "Remote"
+        and opp.get("city") is None
+    )
+
+
+def is_pune_default_eligible(opp: Dict[str, Any]) -> bool:
+    """
+    Pune default feed eligibility:
+    1) Pune-based opportunities (Onsite, Hybrid, or Remote in Pune)
+    2) India-wide remote opportunities explicitly open to Pune / India candidates.
+    Never mixes Mumbai, Bengaluru, Hyderabad, or other non-Pune city jobs.
+    """
+    return matches_city(opp, "Pune") or is_india_wide_remote(opp)
+
+
+_TARGET_TRACK_INDUSTRIES = {
+    "Artificial Intelligence": 12.0,
+    "AI Product & Operations": 12.0,
+    "Data Science / Analytics": 12.0,
+    "Product & Business Analysis": 12.0,
+    "Software Engineering": 9.0,
+    "Web Development": 8.0,
+    "Cloud / Infrastructure": 7.0,
+    "Mobile Development": 7.0,
+}
+
+_TARGET_EARLY_CAREER_RE = re.compile(
+    r"\b(ai|ml|genai|llm|machine learning|software|developer|engineer|data|analytics|analyst|product|business analyst|intern|internship|junior|graduate|entry|fresher|associate)\b",
+    re.IGNORECASE,
+)
+
+
 def compute_opportunity_rank_score(
     opp: Dict[str, Any],
     search_query: Optional[str] = None,
     skill_query: Optional[str] = None,
+    target_city: Optional[str] = "pune",
 ) -> float:
     """
-    Composite ranking score (0-100) balancing geographic priority with
-    role/skill relevance, freshness, and source quality.
-    Geographic priority NEVER overrides explicit search/skill mismatch.
+    Composite ranking score balancing geographic priority (Pune-first default,
+    onsite/hybrid above remote within city), early-career/domain relevance,
+    freshness, and source quality.
     """
-    geo_score = float(opp.get("geo_score") or 0.0)
+    tcity = (target_city or "pune").strip().lower()
+    wmode = opp.get("work_mode") or "Unspecified"
+
+    # 1. Geographic priority component (0-100)
+    if tcity == "pune":
+        if matches_city(opp, "Pune"):
+            if wmode == "Onsite":
+                geo_score = 100.0
+            elif wmode == "Hybrid":
+                geo_score = 98.0
+            elif wmode == "Remote":
+                geo_score = 88.0
+            else:
+                geo_score = 95.0
+        elif is_india_wide_remote(opp):
+            geo_score = 52.0 if opp.get("country") == "India" else 44.0
+        else:
+            geo_score = float(opp.get("geo_score") or 0.0) * 0.4
+    elif tcity in ("mumbai", "bengaluru", "hyderabad"):
+        canon_city = tcity.title()
+        if matches_city(opp, canon_city):
+            geo_score = 100.0 if wmode == "Onsite" else (98.0 if wmode == "Hybrid" else 90.0)
+        else:
+            geo_score = float(opp.get("geo_score") or 0.0)
+    else:
+        geo_score = float(opp.get("geo_score") or 0.0)
+
     quality_score = float(opp.get("data_quality_score") or 0.5) * 100.0
     skills = opp.get("required_skills") or []
 
-    # Skill/role richness baseline (0-100)
-    relevance = min(100.0, 35.0 + len(skills) * 12.0)
+    # 2. Domain, skill & early-career relevance (0-100)
+    relevance = min(76.0, 32.0 + len(skills) * 10.0)
+    ind = opp.get("industry") or ""
+    relevance += _TARGET_TRACK_INDUSTRIES.get(ind, 2.0)
+
+    title_str = opp.get("title") or ""
+    if _TARGET_EARLY_CAREER_RE.search(title_str):
+        relevance += 8.0
+
+    exp_level = opp.get("experience_level") or "Unspecified"
+    if exp_level == "Entry":
+        relevance += 16.0
+    elif exp_level == "Unspecified":
+        relevance += 6.0
+    elif exp_level == "Mid":
+        relevance += 3.0
+
+    relevance = min(100.0, relevance)
+
     if skill_query:
         sq = skill_query.strip().lower()
         if any(sq in s.lower() for s in skills):
@@ -349,7 +464,7 @@ def compute_opportunity_rank_score(
             relevance = 20.0
     if search_query:
         q = search_query.strip().lower()
-        title_low = (opp.get("title") or "").lower()
+        title_low = title_str.lower()
         if q in title_low:
             relevance = 100.0
         elif any(q in s.lower() for s in skills) or q in (opp.get("organization") or "").lower():
@@ -360,5 +475,5 @@ def compute_opportunity_rank_score(
     exp_status = opp.get("expiration_status", "active")
     freshness = 95.0 if exp_status == "active" else (55.0 if exp_status == "expiring_soon" else 10.0)
 
-    composite = (0.35 * relevance) + (0.30 * geo_score) + (0.20 * freshness) + (0.15 * quality_score)
+    composite = (0.38 * geo_score) + (0.32 * relevance) + (0.18 * freshness) + (0.12 * quality_score)
     return round(composite, 2)

@@ -226,6 +226,7 @@ class CareerOpportunityModel(BaseModel):
     raw_location: Optional[str] = None
     city: Optional[str] = None
     primary_cities: List[str] = Field(default_factory=list)
+    tracked_cities: List[str] = Field(default_factory=list)
     state: Optional[str] = None
     country: str = "Unknown"
     country_code: Optional[str] = None

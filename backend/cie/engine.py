@@ -38,14 +38,25 @@ from cie.normalization import (
 )
 from cie.sources import get_registered_sources, BaseIntelligenceSource, SourceFetchResult
 from cie.scoring_engine import recalculate_trends_and_history
-from cie.geo import classify_location, compute_opportunity_rank_score
+from cie.geo import (
+    classify_location,
+    compute_opportunity_rank_score,
+    matches_city,
+    is_india_wide_remote,
+    is_pune_default_eligible,
+)
 
 logger = logging.getLogger("sankalp.cie.engine")
 
 
 def ensure_opp_geo(opp: Dict[str, Any]) -> Dict[str, Any]:
     """Ensure opportunity document has normalized geo metadata without losing raw location."""
-    if "geo_tier" in opp and "india_eligible" in opp and "geo_score" in opp:
+    if (
+        "geo_tier" in opp
+        and "india_eligible" in opp
+        and "geo_score" in opp
+        and "tracked_cities" in opp
+    ):
         return opp
     geo = classify_location(
         raw_location=opp.get("raw_location") or opp.get("location"),
@@ -58,14 +69,17 @@ def ensure_opp_geo(opp: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def compute_geographic_summary(opps: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Compute counts across Tier 1 primary cities, India markets, and excluded listings."""
+    """Compute counts across Pune (primary), Mumbai, Bengaluru, Hyderabad, India markets, and excluded listings."""
     counts = {
         "pune": 0,
-        "bengaluru": 0,
         "mumbai": 0,
+        "bengaluru": 0,
+        "hyderabad": 0,
         "maharashtra_other": 0,
         "india_other": 0,
         "remote_india": 0,
+        "eligible_remote": 0,
+        "pune_default_total": 0,
         "tier_1_total": 0,
         "india_eligible_total": 0,
         "excluded_international": 0,
@@ -74,13 +88,18 @@ def compute_geographic_summary(opps: List[Dict[str, Any]]) -> Dict[str, Any]:
     for raw_o in opps:
         o = ensure_opp_geo(raw_o)
         tier = o.get("geo_tier", "unverified")
-        pcities = set(o.get("primary_cities") or [])
-        if "Pune" in pcities:
+        if matches_city(o, "Pune"):
             counts["pune"] += 1
-        if "Bengaluru" in pcities:
-            counts["bengaluru"] += 1
-        if "Mumbai" in pcities:
+        if matches_city(o, "Mumbai"):
             counts["mumbai"] += 1
+        if matches_city(o, "Bengaluru"):
+            counts["bengaluru"] += 1
+        if matches_city(o, "Hyderabad"):
+            counts["hyderabad"] += 1
+        if is_india_wide_remote(o):
+            counts["eligible_remote"] += 1
+        if is_pune_default_eligible(o):
+            counts["pune_default_total"] += 1
 
         if o.get("india_eligible"):
             counts["india_eligible_total"] += 1
@@ -507,6 +526,8 @@ async def run_career_intelligence_ingestion(
                     "expiration_status": 1,
                     "geo_tier": 1,
                     "india_eligible": 1,
+                    "geo_score": 1,
+                    "tracked_cities": 1,
                     "location": 1,
                     "raw_location": 1,
                     "country": 1,
@@ -525,7 +546,7 @@ async def run_career_intelligence_ingestion(
                     new_exp_status = compute_expiration_status(pub_dt, exp_dt)
                     if new_exp_status != sopp.get("expiration_status"):
                         patch_fields["expiration_status"] = new_exp_status
-                if "geo_tier" not in sopp or "india_eligible" not in sopp or "geo_score" not in sopp:
+                if "geo_tier" not in sopp or "india_eligible" not in sopp or "geo_score" not in sopp or "tracked_cities" not in sopp:
                     geo = classify_location(
                         raw_location=sopp.get("raw_location") or sopp.get("location"),
                         raw_country=sopp.get("country"),
@@ -740,15 +761,12 @@ async def get_intelligence_overview(db: Any = None) -> Dict[str, Any]:
     enriched_active = [ensure_opp_geo(o) for o in active_opps]
     geo_summary = compute_geographic_summary(enriched_active)
     indian_opps = [o for o in enriched_active if o.get("india_eligible")]
-    indian_opps.sort(
-        key=lambda o: (
-            1 if o.get("geo_tier") == "tier_1_primary" else 0,
-            compute_opportunity_rank_score(o),
-        ),
+    pune_default_opps = [o for o in enriched_active if is_pune_default_eligible(o)]
+    pune_default_opps.sort(
+        key=lambda o: compute_opportunity_rank_score(o, target_city="pune"),
         reverse=True,
     )
-    tier1_opps = [o for o in indian_opps if o.get("geo_tier") == "tier_1_primary"]
-    recent_opps = tier1_opps[:9] if len(tier1_opps) >= 9 else indian_opps[:9]
+    recent_opps = pune_default_opps[:9]
 
     freshness = compute_freshness_metadata(sources, runs)
 
@@ -759,6 +777,9 @@ async def get_intelligence_overview(db: Any = None) -> Dict[str, Any]:
             "trending_skills_count": len([t for t in trends if t.get("current_score") is not None]),
             "tracked_skills_total": len(trends),
             "active_opportunities_count": len(indian_opps),
+            "pune_opportunities_count": geo_summary["pune"],
+            "hyderabad_opportunities_count": geo_summary["hyderabad"],
+            "eligible_remote_count": geo_summary["eligible_remote"],
             "primary_cities_count": geo_summary["tier_1_total"],
             "learning_resources_count": len(resources),
             "emerging_roles_count": len(roles),

@@ -86,7 +86,7 @@ const Jigyasa = () => {
   const [experienceFilter, setExperienceFilter] = useState("all");
   const [jobTypeFilter, setJobTypeFilter] = useState("all");
   const [workModeFilter, setWorkModeFilter] = useState("all");
-  const [locationFilter, setLocationFilter] = useState("default");
+  const [locationFilter, setLocationFilter] = useState("pune");
   const [daysFilter, setDaysFilter] = useState("30");
   const [freeOnlyFilter, setFreeOnlyFilter] = useState(false);
 
@@ -138,7 +138,7 @@ const Jigyasa = () => {
   const fetchTabData = async (tab, locOverride) => {
     setLoading(true);
     setError("");
-    const activeLoc = locOverride || locationFilter || "default";
+    const activeLoc = locOverride || locationFilter || "pune";
     try {
       if (tab === "skills") {
         const [trendRes, catRes] = await Promise.all([
@@ -150,7 +150,7 @@ const Jigyasa = () => {
         if (trendRes.data?.freshness) setFreshness(trendRes.data.freshness);
       } else if (tab === "opportunities") {
         const res = await axios.get(`${API}/intelligence/opportunities`, {
-          params: { limit: 60, location_filter: activeLoc },
+          params: { limit: 100, location_filter: activeLoc },
         });
         setOpportunities(res.data?.items || []);
         if (res.data?.geo_summary) setGeoSummary(res.data.geo_summary);
@@ -709,43 +709,56 @@ const Jigyasa = () => {
 
           {/* TAB 2: LIVE VALIDATED OPPORTUNITIES */}
           <TabsContent value="opportunities" data-testid="opportunities-content" className="mt-6 space-y-4">
-            <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Filter opportunities by Indian market location">
-              {[
-                { id: "default", label: "Primary Cities", count: geoSummary?.tier_1_total },
-                { id: "pune", label: "Pune", count: geoSummary?.pune },
-                { id: "bengaluru", label: "Bengaluru", count: geoSummary?.bengaluru },
-                { id: "mumbai", label: "Mumbai", count: geoSummary?.mumbai },
-                {
-                  id: "maharashtra",
-                  label: "Maharashtra",
-                  count:
-                    geoSummary
-                      ? (geoSummary.pune || 0) + (geoSummary.mumbai || 0) + (geoSummary.maharashtra_other || 0)
-                      : undefined,
-                },
-                { id: "all_india", label: "All India", count: geoSummary?.india_eligible_total },
-                { id: "remote_india", label: "Remote (India)", count: geoSummary?.remote_india },
-              ].map((locOpt) => (
-                <button
-                  key={locOpt.id}
-                  type="button"
-                  data-testid={`loc-filter-${locOpt.id}`}
-                  onClick={() => handleLocationFilterChange(locOpt.id)}
-                  className={cn(
-                    "rounded-full border px-3 py-1.5 text-xs font-semibold transition-colors",
-                    locationFilter === locOpt.id
-                      ? "border-[#0D7377] bg-[#0D7377] text-white"
-                      : "border-[#E1E5E2] bg-white text-[#021227] hover:border-[#0D7377]"
-                  )}
-                >
-                  {locOpt.label}
-                  {typeof locOpt.count === "number" ? ` (${locOpt.count})` : ""}
-                </button>
-              ))}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Filter opportunities by target city">
+                {[
+                  { id: "pune", label: "Pune", count: geoSummary?.pune, isPrimary: true },
+                  { id: "mumbai", label: "Mumbai", count: geoSummary?.mumbai },
+                  { id: "bengaluru", label: "Bengaluru", count: geoSummary?.bengaluru },
+                  { id: "hyderabad", label: "Hyderabad", count: geoSummary?.hyderabad },
+                ].map((locOpt) => (
+                  <button
+                    key={locOpt.id}
+                    type="button"
+                    data-testid={`loc-filter-${locOpt.id}`}
+                    onClick={() => handleLocationFilterChange(locOpt.id)}
+                    className={cn(
+                      "rounded-full border px-3.5 py-1.5 text-xs font-semibold transition-colors inline-flex items-center gap-1.5",
+                      locationFilter === locOpt.id
+                        ? "border-[#0D7377] bg-[#0D7377] text-white shadow-sm"
+                        : locOpt.isPrimary
+                          ? "border-[#0D7377]/50 bg-[#DCE9E6]/50 text-[#021227] hover:border-[#0D7377]"
+                          : "border-[#E1E5E2] bg-white text-[#021227] hover:border-[#0D7377]"
+                    )}
+                  >
+                    <span>{locOpt.label}</span>
+                    {locOpt.isPrimary && (
+                      <span
+                        className={cn(
+                          "rounded px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide",
+                          locationFilter === locOpt.id
+                            ? "bg-white/20 text-white"
+                            : "bg-[#0D7377]/10 text-[#0D7377]"
+                        )}
+                      >
+                        Primary
+                      </span>
+                    )}
+                    {typeof locOpt.count === "number" ? (
+                      <span className="tabular-nums opacity-90">({locOpt.count})</span>
+                    ) : null}
+                  </button>
+                ))}
+              </div>
+              {locationFilter === "pune" && typeof geoSummary?.eligible_remote === "number" && (
+                <span className="text-xs text-[#667477]">
+                  Includes {geoSummary.eligible_remote} Pune-eligible remote {geoSummary.eligible_remote === 1 ? "role" : "roles"}
+                </span>
+              )}
             </div>
 
             {oppFeedNotice && (
-              <div className="rounded-lg border border-[#0D7377]/20 bg-[#DCE9E6]/60 px-3.5 py-2 text-xs text-[#021227]">
+              <div className="rounded-lg border border-[#0D7377]/20 bg-[#DCE9E6]/60 px-3.5 py-2 text-xs text-[#021227]" data-testid="opp-feed-notice">
                 {oppFeedNotice}
               </div>
             )}
@@ -758,7 +771,7 @@ const Jigyasa = () => {
               <EmptyState
                 icon={Briefcase}
                 title="No live opportunities match your filters"
-                description="Try switching to All India or Remote (India), or broadening your skill and industry filters."
+                description="Try adjusting work mode, experience level, or industry filters, or explore Mumbai, Bengaluru, or Hyderabad."
               />
             ) : (
               <div className="grid gap-5 md:grid-cols-2 lg:grid-cols-3">
@@ -769,7 +782,10 @@ const Jigyasa = () => {
                       : opp.work_mode && opp.work_mode !== "Unspecified"
                         ? opp.work_mode
                         : opp.job_type;
-                  const cityDisplay = opp.city || opp.location;
+                  const cityDisplay =
+                    opp.tracked_cities?.length > 1
+                      ? opp.tracked_cities.join(", ")
+                      : opp.city || opp.location;
                   return (
                     <article
                       key={opp.opportunity_id}

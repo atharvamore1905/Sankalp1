@@ -458,6 +458,9 @@ async def run_cie_tests():
         assert g_pune["india_eligible"] is True and g_pune["geo_tier"] == "tier_1_primary"
         assert g_pune["geo_score"] == 100
 
+        g_poona = classify_location("Poona, Maharashtra")
+        assert g_poona["city"] == "Pune" and "Pune" in g_poona["tracked_cities"]
+
         g_blr = classify_location("Bangalore, Karnataka", workplace_type="hybrid")
         assert g_blr["city"] == "Bengaluru" and g_blr["work_mode"] == "Hybrid"
         assert g_blr["geo_tier"] == "tier_1_primary" and g_blr["geo_score"] == 95
@@ -471,7 +474,8 @@ async def run_cie_tests():
         assert g_nagpur["geo_score"] == 75 and g_nagpur["india_eligible"] is True
 
         g_hyd = classify_location("Hyderabad, Telangana, India")
-        assert g_hyd["city"] == "Hyderabad" and g_hyd["geo_tier"] == "tier_2_india"
+        assert g_hyd["city"] == "Hyderabad" and "Hyderabad" in g_hyd["tracked_cities"]
+        assert g_hyd["geo_tier"] == "tier_2_india"
         assert g_hyd["geo_score"] == 65 and g_hyd["india_eligible"] is True
 
         g_rem_in = classify_location("Remote - India")
@@ -490,22 +494,35 @@ async def run_cie_tests():
         g_us = classify_location("USA Only", remote_flag=True)
         assert g_us["india_eligible"] is False and g_us["geo_tier"] == "international"
 
-        # Multi-city with International + India remote
-        g_multi = classify_location("Bengaluru, India; Pune, India")
+        # Multi-city parsing preserves both Bengaluru and Hyderabad
+        g_multi = classify_location("Bengaluru, India; Hyderabad, India")
         assert g_multi["india_eligible"] is True
-        assert "Pune" in g_multi["primary_cities"] and "Bengaluru" in g_multi["primary_cities"]
-        assert g_multi["geo_score"] == 100
+        assert "Bengaluru" in g_multi["tracked_cities"] and "Hyderabad" in g_multi["tracked_cities"]
 
-        # Priority ordering check: Pune > Bengaluru > Mumbai
+        # Priority ordering check: Pune Onsite > Pune Remote > India-wide Remote, and Entry > Senior
         now_s = datetime.now(timezone.utc).isoformat()
-        s_pune = compute_opportunity_rank_score({"geo_score": 100, "published_at": now_s, "data_quality_score": 0.8})
-        s_blr = compute_opportunity_rank_score({"geo_score": 95, "published_at": now_s, "data_quality_score": 0.8})
-        s_bom = compute_opportunity_rank_score({"geo_score": 90, "published_at": now_s, "data_quality_score": 0.8})
-        assert s_pune > s_blr > s_bom
+        s_pune_onsite = compute_opportunity_rank_score(
+            {"city": "Pune", "tracked_cities": ["Pune"], "work_mode": "Onsite", "experience_level": "Entry", "industry": "Artificial Intelligence", "published_at": now_s, "data_quality_score": 0.8},
+            target_city="pune",
+        )
+        s_pune_senior = compute_opportunity_rank_score(
+            {"city": "Pune", "tracked_cities": ["Pune"], "work_mode": "Onsite", "experience_level": "Senior", "industry": "Artificial Intelligence", "published_at": now_s, "data_quality_score": 0.8},
+            target_city="pune",
+        )
+        s_pune_remote = compute_opportunity_rank_score(
+            {"city": "Pune", "tracked_cities": ["Pune"], "work_mode": "Remote", "experience_level": "Entry", "industry": "Artificial Intelligence", "published_at": now_s, "data_quality_score": 0.8},
+            target_city="pune",
+        )
+        s_india_remote = compute_opportunity_rank_score(
+            {"city": None, "tracked_cities": [], "india_eligible": True, "geo_tier": "tier_3_india_remote", "country": "India", "work_mode": "Remote", "experience_level": "Entry", "industry": "Artificial Intelligence", "published_at": now_s, "data_quality_score": 0.8},
+            target_city="pune",
+        )
+        assert s_pune_onsite > s_pune_senior
+        assert s_pune_onsite > s_pune_remote > s_india_remote
 
-        record("India-first geographic normalization, bare-Remote rejection, & Pune > Bengaluru > Mumbai ranking")
+        record("Pune-first geographic normalization, Poona/Hyderabad variants, bare-Remote rejection & ranking")
     except Exception as e:
-        record("India-first geographic normalization, bare-Remote rejection, & Pune > Bengaluru > Mumbai ranking", e)
+        record("Pune-first geographic normalization, Poona/Hyderabad variants, bare-Remote rejection & ranking", e)
 
     # 2. HTTP Retry, Timeout & Rate Limiting
     print("\n--- 2. Acquisition Resiliency (Retries, 429, Timeouts, Optional Keys) ---")
@@ -728,19 +745,27 @@ async def run_cie_tests():
             assert r_sd_slug.json()["skill_name"] == "Python"
             assert len(r_sd_slug.json()["trend_history"]) == 2  # yesterday + today
 
-            # Opportunities endpoint filters out expired listings & bare Remote by default; Pune ranks first
+            # Opportunities endpoint defaults to Pune ONLY (+ eligible India-wide remote), never mixing Bengaluru/Mumbai/Hyderabad
             r_opps = await client.get("/api/intelligence/opportunities?skill=Python")
             assert r_opps.status_code == 200
             opps_data = r_opps.json()
-            assert opps_data["total"] == 2
-            assert {o["city"] for o in opps_data["items"]} == {"Pune", "Bengaluru"}
+            assert opps_data["location_filter"] == "pune"
+            assert opps_data["total"] == 1
+            assert opps_data["items"][0]["city"] == "Pune"
             assert all(o["expiration_status"] != "expired" and o["india_eligible"] is True for o in opps_data["items"])
 
-            # City & unverified filters
+            # Explicit secondary city & legacy/unverified filters do not cross-mix cities
             r_pune = await client.get("/api/intelligence/opportunities?location_filter=pune")
             assert r_pune.status_code == 200 and r_pune.json()["total"] == 1
+            r_mum = await client.get("/api/intelligence/opportunities?location_filter=mumbai")
+            assert r_mum.status_code == 200 and r_mum.json()["total"] == 0
             r_blr = await client.get("/api/intelligence/opportunities?location_filter=bengaluru")
             assert r_blr.status_code == 200 and r_blr.json()["total"] == 1
+            assert r_blr.json()["items"][0]["city"] == "Bengaluru"
+            r_hyd = await client.get("/api/intelligence/opportunities?location_filter=hyderabad")
+            assert r_hyd.status_code == 200 and r_hyd.json()["total"] == 0
+            r_all_in = await client.get("/api/intelligence/opportunities?location_filter=all_india")
+            assert r_all_in.status_code == 200 and r_all_in.json()["total"] == 2
             r_unv = await client.get("/api/intelligence/opportunities?location_filter=include_unverified")
             assert r_unv.status_code == 200 and r_unv.json()["total"] == 3
 

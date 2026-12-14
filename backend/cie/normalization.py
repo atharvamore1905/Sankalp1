@@ -405,8 +405,12 @@ def normalize_job_title(title: str) -> str:
 
 def categorize_role(title: str, raw_category: Optional[str] = None, skills: Optional[List[str]] = None) -> str:
     blob = f"{title} {raw_category or ''} {' '.join(skills or [])}".lower()
+    if any(k in blob for k in ("ai product", "ai operations", "ai ops", "aiops", "prompt engineer")):
+        return "AI Product & Operations"
     if any(k in blob for k in ("ai ", "artificial intelligence", "machine learning", "ml ", "llm", "genai", "deep learning", "nlp", "computer vision")):
         return "Artificial Intelligence"
+    if any(k in blob for k in ("product analyst", "business analyst", "business analysis", "product analysis", "product manager", "associate product", "product operations")):
+        return "Product & Business Analysis"
     if any(k in blob for k in ("data scientist", "data analyst", "data engineer", "analytics", "business intelligence", "bi ", "etl")):
         return "Data Science / Analytics"
     if any(k in blob for k in ("security", "cyber", "devsecops", "soc ", "penetration", "infosec")):
@@ -421,14 +425,14 @@ def categorize_role(title: str, raw_category: Optional[str] = None, skills: Opti
         return "Design / Web Dev"
     if any(k in blob for k in ("qa ", "quality assurance", "test automation", "sdet")):
         return "Quality Assurance"
-    if any(k in blob for k in ("product manager", "project manager", "scrum", "architect", "consultant")):
+    if any(k in blob for k in ("project manager", "scrum", "architect", "consultant")):
         return "Management / IT"
     return "Software Engineering"
 
 
 def infer_experience_level(title: str, raw_level: Optional[str] = None) -> str:
     blob = f"{title} {raw_level or ''}".lower()
-    if any(k in blob for k in ("intern", "junior", "entry", "graduate", "fresher", "trainee", "associate", "jr.")):
+    if any(k in blob for k in ("intern", "junior", "entry", "graduate", "new grad", "fresher", "trainee", "associate", "campus", "early career", "jr.")):
         return "Entry"
     if any(k in blob for k in ("principal", "staff", "lead", "head ", "director", "vp ", "architect")):
         return "Lead"

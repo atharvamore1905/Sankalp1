@@ -52,7 +52,12 @@ from migration import run_data_migration
 from demo import SAMPLE_DEMO_PROFILE, SAMPLE_DEMO_GOALS, DemoSessionManager
 from rate_limit import rate_limiter
 from cie.normalization import normalize_skill_name, parse_verified_date
-from cie.geo import compute_opportunity_rank_score
+from cie.geo import (
+    compute_opportunity_rank_score,
+    matches_city,
+    is_india_wide_remote,
+    is_pune_default_eligible,
+)
 from cie.engine import (
     run_career_intelligence_ingestion,
     get_intelligence_overview,
@@ -1157,7 +1162,7 @@ async def generate_career_recommendation(
         backlogs=req.backlogs,
         domain=req.domain,
         user_skills=user_skills,
-        preferred_city=req.city,
+        preferred_city=req.city or "Pune",
         budget=req.budget,
         time_availability=req.time_availability,
         future_goals=req.future_goals,
@@ -2674,7 +2679,7 @@ async def intelligence_opportunities(
     experience_level: Optional[str] = Query(default=None, max_length=40),
     job_type: Optional[str] = Query(default=None, max_length=40),
     work_mode: Optional[str] = Query(default=None, max_length=40),
-    location_filter: Optional[str] = Query(default="default", max_length=40),
+    location_filter: Optional[str] = Query(default="pune", max_length=40),
     location: Optional[str] = Query(default=None, max_length=80),
     days: Optional[int] = Query(default=None, ge=1, le=90),
     search: Optional[str] = Query(default=None, max_length=100),
@@ -2689,7 +2694,7 @@ async def intelligence_opportunities(
             "page": page,
             "limit": limit,
             "total_pages": 0,
-            "location_filter": location_filter or "default",
+            "location_filter": location_filter or "pune",
             "fallback_applied": False,
             "feed_notice": None,
             "geo_summary": compute_geographic_summary([]),
@@ -2705,7 +2710,7 @@ async def intelligence_opportunities(
             "page": page,
             "limit": limit,
             "total_pages": 0,
-            "location_filter": location_filter or "default",
+            "location_filter": location_filter or "pune",
             "fallback_applied": False,
             "feed_notice": None,
             "geo_summary": compute_geographic_summary([]),
@@ -2717,26 +2722,23 @@ async def intelligence_opportunities(
         for o in all_opps
         if o.get("expiration_status") != "expired" and o.get("original_url") and o.get("source_id")
     ]
-    geo_summary = compute_geographic_summary(valid_opps)
 
-    # Map optional legacy ?location= param into location_filter or substring match
-    loc_filter_key = (location_filter or "default").strip().lower()
-    if location and location.strip().lower() != "all" and loc_filter_key == "default":
+    # Map ?location_filter= or legacy ?location= into exact 4-city market keys (default: pune)
+    loc_filter_key = (location_filter or "pune").strip().lower()
+    if loc_filter_key in ("default", ""):
+        loc_filter_key = "pune"
+    if location and location.strip().lower() != "all" and loc_filter_key == "pune":
         loc_low = location.strip().lower()
-        if "pune" in loc_low:
-            loc_filter_key = "pune"
+        if "mumbai" in loc_low:
+            loc_filter_key = "mumbai"
         elif "bengaluru" in loc_low or "bangalore" in loc_low:
             loc_filter_key = "bengaluru"
-        elif "mumbai" in loc_low:
-            loc_filter_key = "mumbai"
-        elif "maharashtra" in loc_low:
-            loc_filter_key = "maharashtra"
-        elif "remote" in loc_low:
-            loc_filter_key = "remote_india"
-        elif "india" in loc_low:
-            loc_filter_key = "all_india"
+        elif "hyderabad" in loc_low:
+            loc_filter_key = "hyderabad"
+        elif "pune" in loc_low or "poona" in loc_low:
+            loc_filter_key = "pune"
 
-    # Apply common non-geographic filters first (for clean Tier 1 -> India fallback evaluation)
+    # Apply non-geographic filters first
     base = valid_opps
     if industry and industry.lower() != "all":
         base = [o for o in base if industry.lower() in o.get("industry", "").lower()]
@@ -2752,7 +2754,7 @@ async def intelligence_opportunities(
         base = [o for o in base if job_type.lower() in o.get("job_type", "").lower()]
     if work_mode and work_mode.lower() != "all":
         base = [o for o in base if o.get("work_mode", "").lower() == work_mode.lower()]
-    if location and location.strip().lower() != "all" and loc_filter_key not in ("pune", "bengaluru", "mumbai", "maharashtra", "remote_india", "all_india"):
+    if location and location.strip().lower() != "all" and loc_filter_key not in ("pune", "mumbai", "bengaluru", "hyderabad"):
         loc_sub = location.strip().lower()
         base = [o for o in base if loc_sub in o.get("location", "").lower() or loc_sub in (o.get("city") or "").lower()]
     if days is not None:
@@ -2774,58 +2776,53 @@ async def intelligence_opportunities(
             or any(q in rs.lower() for rs in o.get("required_skills", []))
         ]
 
-    # Geographic filtering (never expose international-only positions in primary/India feeds)
+    # Geo summary across valid active opportunities (plus filtered-slice city counts when helpful)
+    geo_summary = compute_geographic_summary(valid_opps)
+
+    # Strict 4-city geographic filtering:
+    # Pune (default) shows ONLY Pune listings (Onsite/Hybrid prioritized above Remote) + India-wide Remote open to Pune candidates.
+    # Mumbai, Bengaluru, Hyderabad show ONLY their exact city listings (no silent mixing).
     fallback_applied = False
     feed_notice: Optional[str] = None
+    rank_target_city = "pune"
 
-    if loc_filter_key == "pune":
-        filtered = [o for o in base if "Pune" in (o.get("primary_cities") or []) or o.get("city") == "Pune"]
+    if loc_filter_key == "mumbai":
+        rank_target_city = "mumbai"
+        filtered = [o for o in base if matches_city(o, "Mumbai")]
     elif loc_filter_key == "bengaluru":
-        filtered = [o for o in base if "Bengaluru" in (o.get("primary_cities") or []) or o.get("city") == "Bengaluru"]
-    elif loc_filter_key == "mumbai":
-        filtered = [o for o in base if "Mumbai" in (o.get("primary_cities") or []) or o.get("city") == "Mumbai"]
-    elif loc_filter_key == "maharashtra":
-        filtered = [
-            o for o in base
-            if o.get("india_eligible") and (
-                o.get("state") == "Maharashtra"
-                or o.get("geo_tier") == "tier_2_maharashtra"
-                or "Pune" in (o.get("primary_cities") or [])
-                or "Mumbai" in (o.get("primary_cities") or [])
-            )
-        ]
-    elif loc_filter_key == "remote_india":
-        filtered = [
-            o for o in base
-            if o.get("india_eligible") and (
-                o.get("work_mode") == "Remote"
-                or o.get("geo_tier") == "tier_3_india_remote"
-            )
-        ]
-    elif loc_filter_key == "all_india":
-        filtered = [o for o in base if o.get("india_eligible")]
+        rank_target_city = "bengaluru"
+        filtered = [o for o in base if matches_city(o, "Bengaluru")]
+    elif loc_filter_key == "hyderabad":
+        rank_target_city = "hyderabad"
+        filtered = [o for o in base if matches_city(o, "Hyderabad")]
     elif loc_filter_key == "include_unverified":
         filtered = [o for o in base if o.get("geo_tier") != "international"]
+    elif loc_filter_key == "all_india":
+        filtered = [o for o in base if o.get("india_eligible")]
     else:
-        # Default feed: Prioritize Tier 1 (Pune, Bengaluru, Mumbai); supplement with other India & India-remote if < 12
-        tier1 = [o for o in base if o.get("geo_tier") == "tier_1_primary"]
-        if len(tier1) >= 12:
-            filtered = tier1
-        else:
-            secondary_and_remote = [
-                o for o in base
-                if o.get("india_eligible") and o.get("geo_tier") != "tier_1_primary"
-            ]
-            filtered = tier1 + secondary_and_remote
-            if secondary_and_remote and len(tier1) < 12:
-                fallback_applied = True
-                feed_notice = (
-                    f"Showing {len(tier1)} Pune, Bengaluru & Mumbai openings first, plus "
-                    f"{len(secondary_and_remote)} secondary Indian & India-eligible remote roles."
-                )
+        # Primary Market: Pune (default)
+        loc_filter_key = "pune"
+        rank_target_city = "pune"
+        pune_opps = [o for o in base if matches_city(o, "Pune")]
+        eligible_remote_opps = [
+            o for o in base
+            if not matches_city(o, "Pune") and is_india_wide_remote(o)
+        ]
+        filtered = pune_opps + eligible_remote_opps
+        if eligible_remote_opps:
+            fallback_applied = True
+            feed_notice = (
+                f"Showing {len(pune_opps)} Pune-based openings first, plus "
+                f"{len(eligible_remote_opps)} India-wide remote opportunities open to Pune candidates."
+            )
 
     filtered.sort(
-        key=lambda o: compute_opportunity_rank_score(o, search_query=search, skill_query=skill),
+        key=lambda o: compute_opportunity_rank_score(
+            o,
+            search_query=search,
+            skill_query=skill,
+            target_city=rank_target_city,
+        ),
         reverse=True,
     )
 
