@@ -6,8 +6,10 @@ growth rates against comparable historical windows, and daily historical snapsho
 Never fabricates percentages or scores when evidence is insufficient.
 """
 
+import asyncio
 import logging
 import math
+import time
 from collections import defaultdict
 from datetime import datetime, timezone, timedelta
 from typing import Dict, Any, List, Optional, Tuple
@@ -15,6 +17,7 @@ from typing import Dict, Any, List, Optional, Tuple
 from models import utc_now
 from cie.normalization import normalize_skill_name, parse_verified_date, SKILL_ONTOLOGY
 from cie.geo import classify_location
+from cie.db_ops import bulk_write_ops
 
 logger = logging.getLogger("sankalp.cie.scoring")
 
@@ -184,9 +187,30 @@ async def recalculate_trends_and_history(
 
     now = utc_now()
     today_str = now.strftime("%Y-%m-%d")
+    t_score_start = time.monotonic()
 
-    # 1. Load active opportunities (non-expired) and ensure geographic classification
-    all_opps = await db.career_opportunities.find({}, {"_id": 0}).to_list(2000)
+    # 1. Load active opportunities (projected fields only) and ensure geographic classification
+    opp_projection = {
+        "_id": 0,
+        "source_id": 1,
+        "published_at": 1,
+        "expiration_status": 1,
+        "normalized_title": 1,
+        "title": 1,
+        "industry": 1,
+        "experience_level": 1,
+        "required_skills": 1,
+        "primary_cities": 1,
+        "city": 1,
+        "geo_tier": 1,
+        "india_eligible": 1,
+        "raw_location": 1,
+        "location": 1,
+        "country": 1,
+        "work_mode": 1,
+        "description_excerpt": 1,
+    }
+    all_opps = await db.career_opportunities.find({}, opp_projection).to_list(2500)
     active_opps = [o for o in all_opps if o.get("expiration_status") != "expired"]
 
     enriched_opps: List[Dict[str, Any]] = []
@@ -304,12 +328,15 @@ async def recalculate_trends_and_history(
         acc["github_stars_sum"] += int(sig.get("repo_stars", 0))
         acc["sources"][src_id] += 1
 
-    # 3. Also load existing career_skills & previous trend_history snapshots
-    existing_skills_docs = await db.career_skills.find({}, {"_id": 0}).to_list(1000)
+    # 3. Load existing career_skills & previous trend_history snapshots (projected fields only)
+    existing_skills_docs = await db.career_skills.find({}, {"_id": 0, "skill_id": 1, "first_detected": 1}).to_list(1000)
     existing_skills_map = {d["skill_id"]: d for d in existing_skills_docs if "skill_id" in d}
 
     # Fetch most recent historical snapshot BEFORE today for comparable window
-    all_hist = await db.trend_history.find({"entity_type": "skill"}, {"_id": 0}).sort("measurement_date", -1).to_list(5000)
+    all_hist = await db.trend_history.find(
+        {"entity_type": "skill"},
+        {"_id": 0, "entity_id": 1, "score": 1, "measurement_date": 1},
+    ).sort("measurement_date", -1).to_list(3000)
     prev_snapshot_map: Dict[str, Dict[str, Any]] = {}
     for h in all_hist:
         eid = h.get("entity_id")
@@ -320,9 +347,12 @@ async def recalculate_trends_and_history(
     max_job_mentions = max((v["job_mentions"] for v in skill_acc.values()), default=1)
     max_eco_mentions = max((v["ecosystem_mentions"] for v in skill_acc.values()), default=1)
 
-    trends_written = 0
-    history_written = 0
     computed_trends: List[Dict[str, Any]] = []
+    skill_trend_ops: List[Dict[str, Any]] = []
+    career_skill_ops: List[Dict[str, Any]] = []
+    history_ops: List[Dict[str, Any]] = []
+    role_ops: List[Dict[str, Any]] = []
+    highlight_ops: List[Dict[str, Any]] = []
 
     for slug, acc in skill_acc.items():
         source_attr = [
@@ -361,14 +391,12 @@ async def recalculate_trends_and_history(
         )
         computed_trends.append(trend_doc)
 
-        await db.skill_trends.update_one(
-            {"skill_id": slug},
-            {"$set": trend_doc},
-            upsert=True,
-        )
-        trends_written += 1
+        skill_trend_ops.append({
+            "type": "upsert",
+            "filter": {"skill_id": slug},
+            "set": trend_doc,
+        })
 
-        # Upsert CareerSkill normalized entity
         ont = SKILL_ONTOLOGY.get(slug, {})
         skill_doc = {
             "skill_id": slug,
@@ -380,13 +408,13 @@ async def recalculate_trends_and_history(
             "source_ids": list(acc["sources"].keys()),
             "last_updated": now.isoformat(),
         }
-        await db.career_skills.update_one(
-            {"skill_id": slug},
-            {"$set": skill_doc, "$setOnInsert": {"first_detected": now.isoformat()}},
-            upsert=True,
-        )
+        career_skill_ops.append({
+            "type": "upsert",
+            "filter": {"skill_id": slug},
+            "set": skill_doc,
+            "set_on_insert": {"first_detected": now.isoformat()},
+        })
 
-        # Upsert daily TrendHistory snapshot for skills with any signals
         hist_doc = {
             "entity_id": slug,
             "entity_type": "skill",
@@ -400,14 +428,14 @@ async def recalculate_trends_and_history(
             "confidence_level": trend_doc["confidence_level"],
             "trend_status": trend_doc["trend_status"],
         }
-        await db.trend_history.update_one(
-            {"entity_type": "skill", "entity_id": slug, "measurement_date": today_str},
-            {"$set": hist_doc, "$setOnInsert": {"snapshot_id": f"skill-{slug}-{today_str}"}},
-            upsert=True,
-        )
-        history_written += 1
+        history_ops.append({
+            "type": "upsert",
+            "filter": {"entity_type": "skill", "entity_id": slug, "measurement_date": today_str},
+            "set": hist_doc,
+            "set_on_insert": {"snapshot_id": f"skill-{slug}-{today_str}"},
+        })
 
-    # 4. Update CareerRoles derived from live Indian opportunities
+    # 4. Prepare CareerRoles derived from live Indian opportunities
     from cie.normalization import slugify
     top_roles = sorted(role_acc.values(), key=lambda r: (r["primary_city_count"], r["count"]), reverse=True)[:80]
     for r in top_roles:
@@ -429,13 +457,13 @@ async def recalculate_trends_and_history(
             "source_ids": list(r["source_ids"]),
             "last_updated": now.isoformat(),
         }
-        await db.career_roles.update_one(
-            {"role_id": r_slug},
-            {"$set": role_doc},
-            upsert=True,
-        )
+        role_ops.append({
+            "type": "upsert",
+            "filter": {"role_id": r_slug},
+            "set": role_doc,
+        })
 
-    # 5. Record industry & geo daily history snapshots for Drishtikon
+    # 5. Prepare industry & geo daily history snapshots for Drishtikon
     industry_counts: Dict[str, int] = defaultdict(int)
     geo_counts: Dict[str, int] = defaultdict(int)
     for opp in relevant_opps:
@@ -449,49 +477,45 @@ async def recalculate_trends_and_history(
 
     for ind, cnt in industry_counts.items():
         ind_id = slugify(ind)
-        await db.trend_history.update_one(
-            {"entity_type": "industry", "entity_id": ind_id, "measurement_date": today_str},
-            {
-                "$set": {
-                    "entity_id": ind_id,
-                    "entity_type": "industry",
-                    "entity_name": ind,
-                    "score": float(cnt),
-                    "mention_count": cnt,
-                    "measurement_date": today_str,
-                    "measured_at": now.isoformat(),
-                    "supporting_data": {"active_opportunities": cnt},
-                    "confidence_score": 0.9 if cnt >= 3 else 0.5,
-                    "confidence_level": "High confidence" if cnt >= 3 else "Moderate confidence",
-                    "trend_status": "Stable",
-                },
-                "$setOnInsert": {"snapshot_id": f"ind-{ind_id}-{today_str}"},
+        history_ops.append({
+            "type": "upsert",
+            "filter": {"entity_type": "industry", "entity_id": ind_id, "measurement_date": today_str},
+            "set": {
+                "entity_id": ind_id,
+                "entity_type": "industry",
+                "entity_name": ind,
+                "score": float(cnt),
+                "mention_count": cnt,
+                "measurement_date": today_str,
+                "measured_at": now.isoformat(),
+                "supporting_data": {"active_opportunities": cnt},
+                "confidence_score": 0.9 if cnt >= 3 else 0.5,
+                "confidence_level": "High confidence" if cnt >= 3 else "Moderate confidence",
+                "trend_status": "Stable",
             },
-            upsert=True,
-        )
+            "set_on_insert": {"snapshot_id": f"ind-{ind_id}-{today_str}"},
+        })
 
     for geo_label, cnt in geo_counts.items():
         geo_id = slugify(geo_label)
-        await db.trend_history.update_one(
-            {"entity_type": "market_geo", "entity_id": geo_id, "measurement_date": today_str},
-            {
-                "$set": {
-                    "entity_id": geo_id,
-                    "entity_type": "market_geo",
-                    "entity_name": geo_label,
-                    "score": float(cnt),
-                    "mention_count": cnt,
-                    "measurement_date": today_str,
-                    "measured_at": now.isoformat(),
-                    "supporting_data": {"active_opportunities": cnt},
-                    "confidence_score": 0.9 if cnt >= 3 else 0.6,
-                    "confidence_level": "High confidence" if cnt >= 3 else "Moderate confidence",
-                    "trend_status": "Stable",
-                },
-                "$setOnInsert": {"snapshot_id": f"geo-{geo_id}-{today_str}"},
+        history_ops.append({
+            "type": "upsert",
+            "filter": {"entity_type": "market_geo", "entity_id": geo_id, "measurement_date": today_str},
+            "set": {
+                "entity_id": geo_id,
+                "entity_type": "market_geo",
+                "entity_name": geo_label,
+                "score": float(cnt),
+                "mention_count": cnt,
+                "measurement_date": today_str,
+                "measured_at": now.isoformat(),
+                "supporting_data": {"active_opportunities": cnt},
+                "confidence_score": 0.9 if cnt >= 3 else 0.6,
+                "confidence_level": "High confidence" if cnt >= 3 else "Moderate confidence",
+                "trend_status": "Stable",
             },
-            upsert=True,
-        )
+            "set_on_insert": {"snapshot_id": f"geo-{geo_id}-{today_str}"},
+        })
 
     # 6. Generate data-backed Career Intelligence Highlights (derived strictly from stored counts)
     scored_trends = [t for t in computed_trends if t.get("current_score") is not None]
@@ -499,34 +523,54 @@ async def recalculate_trends_and_history(
 
     for t in scored_trends[:3]:
         sig_id = f"highlight-top-{t['skill_id']}-{today_str}"
-        await db.emerging_signals.update_one(
-            {"signal_id": sig_id},
-            {
-                "$set": {
-                    "signal_id": sig_id,
-                    "title": f"{t['skill_name']} ranks among top demanded skills ({t['current_score']}/100)",
-                    "signal_type": "rising_skill" if t["trend_status"] in ("Growing", "Emerging") else "market_shift",
-                    "summary": (
-                        f"Observed across {t['demand_signals']['source_count']} independent sources with "
-                        f"{t['demand_signals']['job_mentions']} active job listings and "
-                        f"{t['demand_signals']['ecosystem_mentions']} developer ecosystem signals ({t['confidence_level']})."
-                    ),
-                    "related_skills": [t["skill_name"]],
-                    "evidence": t["demand_signals"],
-                    "source_id": "cie_trend_engine",
-                    "source_name": "Sankalp Trend Scoring Engine",
-                    "original_url": None,
-                    "detected_at": now.isoformat(),
-                }
+        highlight_ops.append({
+            "type": "upsert",
+            "filter": {"signal_id": sig_id},
+            "set": {
+                "signal_id": sig_id,
+                "title": f"{t['skill_name']} ranks among top demanded skills ({t['current_score']}/100)",
+                "signal_type": "rising_skill" if t["trend_status"] in ("Growing", "Emerging") else "market_shift",
+                "summary": (
+                    f"Observed across {t['demand_signals']['source_count']} independent sources with "
+                    f"{t['demand_signals']['job_mentions']} active job listings and "
+                    f"{t['demand_signals']['ecosystem_mentions']} developer ecosystem signals ({t['confidence_level']})."
+                ),
+                "related_skills": [t["skill_name"]],
+                "evidence": t["demand_signals"],
+                "source_id": "cie_trend_engine",
+                "source_name": "Sankalp Trend Scoring Engine",
+                "original_url": None,
+                "detected_at": now.isoformat(),
             },
-            upsert=True,
-        )
+        })
+
+    scoring_compute_ms = int((time.monotonic() - t_score_start) * 1000)
+
+    # Flush all scoring writes in parallel batches
+    t_write_start = time.monotonic()
+    await asyncio.gather(
+        bulk_write_ops(db.skill_trends, skill_trend_ops),
+        bulk_write_ops(db.career_skills, career_skill_ops),
+        bulk_write_ops(db.trend_history, history_ops),
+        bulk_write_ops(db.career_roles, role_ops),
+        bulk_write_ops(db.emerging_signals, highlight_ops),
+    )
+    db_write_ms = int((time.monotonic() - t_write_start) * 1000)
+    total_scoring_ms = int((time.monotonic() - t_score_start) * 1000)
+
+    logger.info(
+        f"CIE scoring complete: skills_scored={len(scored_trends)}, roles={len(top_roles)}, "
+        f"history_ops={len(history_ops)}, compute_ms={scoring_compute_ms}, db_write_ms={db_write_ms}, total_ms={total_scoring_ms}"
+    )
 
     return {
         "status": "completed",
         "calculation_date": today_str,
         "skills_scored": len(scored_trends),
         "skills_insufficient_data": len(computed_trends) - len(scored_trends),
-        "history_snapshots_written": history_written,
+        "history_snapshots_written": len(history_ops),
         "roles_updated": len(top_roles),
+        "scoring_duration_ms": scoring_compute_ms,
+        "db_write_duration_ms": db_write_ms,
+        "total_duration_ms": total_scoring_ms,
     }

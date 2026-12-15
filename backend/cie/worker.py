@@ -56,7 +56,7 @@ def _sources_for_category(category: str) -> Optional[List[str]]:
     return [s.metadata.source_id for s in get_registered_sources() if s.metadata.source_type == target_type]
 
 
-async def execute_once(category: str = "all") -> int:
+async def execute_once(category: str = "all", resume: bool = True) -> int:
     db = get_db()
     if db is None:
         logger.error("Database unavailable: set MONGO_URL (or LOCAL_DEV=true) before running worker.")
@@ -64,18 +64,22 @@ async def execute_once(category: str = "all") -> int:
 
     await init_db_indexes(db)
     source_filter = _sources_for_category(category)
-    logger.info(f"Starting CIE ingestion pass (category={category})...")
+    logger.info(f"Starting CIE ingestion pass (category={category}, resume={resume})...")
     result = await run_career_intelligence_ingestion(
         db=db,
         trigger=f"worker:{category}",
         actor="system:cie_worker",
         source_filter=source_filter,
+        resume=resume,
+        checkpoint_key=f"cie_worker_{category}",
     )
     status = result.get("status")
+    timings = result.get("phase_timings") or {}
     logger.info(
         f"CIE worker pass finished: status={status}, collected={result.get('records_collected')}, "
         f"added={result.get('records_added')}, updated={result.get('records_updated')}, "
-        f"rejected={result.get('records_rejected')}"
+        f"rejected={result.get('records_rejected')}, duration_ms={result.get('duration_ms')}, "
+        f"timings={timings}"
     )
     client = get_mongo_client()
     if client is not None:
@@ -157,10 +161,15 @@ def main() -> int:
         default="all",
         help="Source category filter for --once mode",
     )
+    parser.add_argument(
+        "--no-resume",
+        action="store_true",
+        help="Force fresh fetch of all sources instead of resuming an incomplete checkpoint",
+    )
     args = parser.parse_args()
 
     if args.once:
-        return asyncio.run(execute_once(category=args.category))
+        return asyncio.run(execute_once(category=args.category, resume=(not args.no_resume)))
     return asyncio.run(run_scheduler_loop())
 
 

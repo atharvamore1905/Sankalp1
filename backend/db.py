@@ -68,9 +68,9 @@ def get_mongo_client() -> Optional[AsyncIOMotorClient]:
     if mongo_url:
         try:
             client_kwargs: Dict[str, Any] = {
-                "serverSelectionTimeoutMS": 5000,
-                "connectTimeoutMS": 5000,
-                "socketTimeoutMS": 15000,
+                "serverSelectionTimeoutMS": 8000,
+                "connectTimeoutMS": 8000,
+                "socketTimeoutMS": 30000,
                 "maxIdleTimeMS": 45000,
                 "maxPoolSize": 10,
             }
@@ -183,6 +183,7 @@ async def init_db_indexes(database: AsyncIOMotorDatabase):
 
         await database.ingestion_runs.create_index("run_id", unique=True)
         await database.ingestion_runs.create_index([("started_at", -1)])
+        await database.cie_checkpoints.create_index("checkpoint_id", unique=True)
 
         logger.info("Successfully initialized MongoDB indexes.")
     except Exception as e:

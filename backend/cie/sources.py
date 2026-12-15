@@ -64,6 +64,8 @@ class SourceFetchResult:
     error_message: Optional[str] = None
     http_status: Optional[int] = None
     latency_ms: int = 0
+    fetch_started_at: Optional[str] = None
+    fetch_ended_at: Optional[str] = None
 
 
 # Per-source last-call timestamps for polite rate limiting
@@ -920,14 +922,15 @@ class HackerNewsAlgoliaSource(BaseIntelligenceSource):
         t0 = time.monotonic()
         res = await fetch_json_with_retry(
             client,
-            "https://hn.algolia.com/api/v1/search",
+            "https://hn.algolia.com/api/v1/search_by_date",
             self.metadata.source_id,
             params={
-                "query": "AI engineering OR software skills OR cloud infrastructure",
+                "query": "AI",
                 "tags": "story",
+                "numericFilters": "points>=20",
                 "hitsPerPage": 20,
             },
-            min_interval_seconds=1.5,
+            min_interval_seconds=1.0,
         )
         latency = int((time.monotonic() - t0) * 1000)
         if not res["ok"]:

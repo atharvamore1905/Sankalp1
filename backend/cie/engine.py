@@ -38,6 +38,7 @@ from cie.normalization import (
 )
 from cie.sources import get_registered_sources, BaseIntelligenceSource, SourceFetchResult
 from cie.scoring_engine import recalculate_trends_and_history
+from cie.db_ops import bulk_write_ops
 from cie.geo import (
     classify_location,
     compute_opportunity_rank_score,
@@ -170,6 +171,7 @@ async def sync_source_registry(db: Any, sources: Optional[List[BaseIntelligenceS
         existing_map = {d["source_id"]: d for d in existing_docs if "source_id" in d}
 
     result_map: Dict[str, Dict[str, Any]] = {}
+    upsert_ops: List[Dict[str, Any]] = []
     now_iso = utc_now().isoformat()
     for src in srcs:
         m = src.metadata
@@ -202,13 +204,42 @@ async def sync_source_registry(db: Any, sources: Optional[List[BaseIntelligenceS
             "updated_at": now_iso,
         }
         result_map[m.source_id] = doc
-        if db is not None:
-            await db.intelligence_sources.update_one(
-                {"source_id": m.source_id},
-                {"$set": doc},
-                upsert=True,
-            )
+        upsert_ops.append({
+            "type": "upsert",
+            "filter": {"source_id": m.source_id},
+            "set": doc,
+        })
+    if db is not None and upsert_ops:
+        await bulk_write_ops(db.intelligence_sources, upsert_ops)
     return result_map
+
+
+async def _load_incomplete_checkpoint(db: Any, checkpoint_id: str, max_age_hours: int = 6) -> Optional[Dict[str, Any]]:
+    if db is None or getattr(db, "cie_checkpoints", None) is None:
+        return None
+    try:
+        cp = await db.cie_checkpoints.find_one({"checkpoint_id": checkpoint_id}, {"_id": 0})
+        if not cp or cp.get("status") not in ("in_progress", "partial_failure"):
+            return None
+        started_dt = parse_verified_date(cp.get("started_at"))
+        if not started_dt or (utc_now() - started_dt) > timedelta(hours=max_age_hours):
+            return None
+        return cp
+    except Exception:
+        return None
+
+
+async def _save_checkpoint(db: Any, checkpoint_id: str, doc: Dict[str, Any]) -> None:
+    if db is None or getattr(db, "cie_checkpoints", None) is None:
+        return
+    try:
+        await db.cie_checkpoints.update_one(
+            {"checkpoint_id": checkpoint_id},
+            {"$set": {**doc, "checkpoint_id": checkpoint_id}},
+            upsert=True,
+        )
+    except Exception:
+        pass
 
 
 async def run_career_intelligence_ingestion(
@@ -217,10 +248,13 @@ async def run_career_intelligence_ingestion(
     actor: str = "system:cie",
     source_filter: Optional[List[str]] = None,
     sources_override: Optional[List[BaseIntelligenceSource]] = None,
+    resume: bool = False,
+    checkpoint_key: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Execute an end-to-end idempotent CIE ingestion + trend scoring run.
     Safe against concurrent runs, partial source failures, and malformed records.
+    Uses single-pass pre-loading + batched MongoDB bulk_write + per-source checkpoints.
     """
     database = db if db is not None else get_db()
     if database is None:
@@ -250,6 +284,21 @@ async def run_career_intelligence_ingestion(
                 "errors": [{"scope": "concurrency", "error": "Active ingestion lease held by another worker"}],
             }
 
+        cp_id = checkpoint_key or ("cie_all" if not source_filter else f"cie_{trigger}")
+        completed_checkpoint_sources: set = set()
+        cp_skill_signals_by_source: Dict[str, List[Dict[str, Any]]] = {}
+        if resume:
+            prev_cp = await _load_incomplete_checkpoint(database, cp_id)
+            if prev_cp:
+                completed_checkpoint_sources = set(prev_cp.get("completed_sources") or [])
+                if isinstance(prev_cp.get("skill_signals_by_source"), dict):
+                    cp_skill_signals_by_source = prev_cp["skill_signals_by_source"]
+                if completed_checkpoint_sources:
+                    logger.info(
+                        f"[CIE_CHECKPOINT] Resuming checkpoint={cp_id} from run={prev_cp.get('run_id')}; "
+                        f"skipping already-persisted sources={sorted(completed_checkpoint_sources)}"
+                    )
+
         run_doc: Dict[str, Any] = {
             "run_id": run_id,
             "trigger": trigger,
@@ -257,6 +306,7 @@ async def run_career_intelligence_ingestion(
             "started_at": started_at.isoformat(),
             "completed_at": None,
             "status": "running",
+            "resumed": bool(completed_checkpoint_sources),
             "sources_attempted": [],
             "records_collected": 0,
             "records_added": 0,
@@ -265,12 +315,26 @@ async def run_career_intelligence_ingestion(
             "rejected_samples": [],
             "errors": [],
             "trend_calculation_status": "pending",
+            "phase_timings": {},
             "duration_ms": None,
         }
         try:
             await database.ingestion_runs.insert_one(dict(run_doc))
         except Exception as e:
             logger.warning(f"Could not insert initial ingestion_run: {type(e).__name__}")
+
+        await _save_checkpoint(
+            database,
+            cp_id,
+            {
+                "run_id": run_id,
+                "status": "in_progress",
+                "started_at": started_at.isoformat(),
+                "completed_sources": sorted(completed_checkpoint_sources),
+                "failed_sources": [],
+                "updated_at": started_at.isoformat(),
+            },
+        )
 
         try:
             all_sources = sources_override if sources_override is not None else get_registered_sources()
@@ -280,35 +344,103 @@ async def run_career_intelligence_ingestion(
 
             source_docs = await sync_source_registry(database, all_sources)
 
-            # Bounded concurrent fetching across sources
-            sem = asyncio.Semaphore(4)
+            # Bounded concurrent fetching across sources reusing one pooled HTTP client
+            sem = asyncio.Semaphore(5)
 
             async def _fetch_one(src: BaseIntelligenceSource, client: httpx.AsyncClient) -> SourceFetchResult:
-                src_doc = source_docs.get(src.metadata.source_id, {})
+                sid = src.metadata.source_id
+                src_doc = source_docs.get(sid, {})
+                f_start_iso = utc_now().isoformat()
+                if sid in completed_checkpoint_sources:
+                    return SourceFetchResult(
+                        source_id=sid,
+                        source_name=src.metadata.source_name,
+                        source_type=src.metadata.source_type,
+                        status="resumed_skipped",
+                        error_message="Already persisted in active checkpoint",
+                        fetch_started_at=f_start_iso,
+                        fetch_ended_at=f_start_iso,
+                    )
                 if not src_doc.get("enabled", True):
                     return SourceFetchResult(
-                        source_id=src.metadata.source_id,
+                        source_id=sid,
                         source_name=src.metadata.source_name,
                         source_type=src.metadata.source_type,
                         status="disabled",
                         error_message="Source disabled by administrator",
+                        fetch_started_at=f_start_iso,
+                        fetch_ended_at=f_start_iso,
                     )
                 async with sem:
+                    s_t0 = time.monotonic()
+                    f_start_iso = utc_now().isoformat()
                     try:
-                        return await asyncio.wait_for(src.collect(client), timeout=55.0)
+                        res = await asyncio.wait_for(src.collect(client), timeout=45.0)
+                        res.fetch_started_at = res.fetch_started_at or f_start_iso
+                        res.fetch_ended_at = res.fetch_ended_at or utc_now().isoformat()
+                        if not res.latency_ms:
+                            res.latency_ms = int((time.monotonic() - s_t0) * 1000)
+                        return res
                     except Exception as exc:
                         return SourceFetchResult(
-                            source_id=src.metadata.source_id,
+                            source_id=sid,
                             source_name=src.metadata.source_name,
                             source_type=src.metadata.source_type,
                             status="failed",
                             error_message=f"Collection error ({type(exc).__name__})",
+                            latency_ms=int((time.monotonic() - s_t0) * 1000),
+                            fetch_started_at=f_start_iso,
+                            fetch_ended_at=utc_now().isoformat(),
                         )
 
-            async with httpx.AsyncClient() as http_client:
-                fetch_results: List[SourceFetchResult] = await asyncio.gather(
-                    *[_fetch_one(src, http_client) for src in all_sources]
-                )
+            t_fetch_start = time.monotonic()
+            http_limits = httpx.Limits(max_connections=25, max_keepalive_connections=12)
+            http_timeout = httpx.Timeout(20.0, connect=8.0)
+
+            # Preload existing DB IDs & sweep projection concurrently while fetching external APIs
+            async def _fetch_all_sources():
+                async with httpx.AsyncClient(limits=http_limits, timeout=http_timeout) as http_client:
+                    return await asyncio.gather(*[_fetch_one(src, http_client) for src in all_sources])
+
+            opp_proj = {
+                "_id": 0,
+                "opportunity_id": 1,
+                "dedupe_key": 1,
+                "published_at": 1,
+                "expires_at": 1,
+                "expiration_status": 1,
+                "geo_tier": 1,
+                "india_eligible": 1,
+                "geo_score": 1,
+                "tracked_cities": 1,
+                "location": 1,
+                "raw_location": 1,
+                "country": 1,
+                "work_mode": 1,
+                "title": 1,
+                "description_excerpt": 1,
+            }
+
+            fetch_results, existing_opps_list, existing_res_list, existing_sig_list = await asyncio.gather(
+                _fetch_all_sources(),
+                database.career_opportunities.find({}, opp_proj).to_list(3000),
+                database.learning_resources.find({}, {"_id": 0, "resource_id": 1}).to_list(1500),
+                database.emerging_signals.find({}, {"_id": 0, "signal_id": 1}).to_list(500),
+            )
+            fetch_phase_ms = int((time.monotonic() - t_fetch_start) * 1000)
+
+            # In-memory lookup maps eliminate ~1,600 sequential find_one queries
+            opp_by_id: Dict[str, str] = {}
+            opp_by_dedupe: Dict[str, str] = {}
+            for eopp in existing_opps_list:
+                oid = eopp.get("opportunity_id")
+                dk = eopp.get("dedupe_key")
+                if oid:
+                    opp_by_id[oid] = oid
+                    if dk:
+                        opp_by_dedupe[dk] = oid
+            existing_res_ids = {r.get("resource_id") for r in existing_res_list if r.get("resource_id")}
+            existing_sig_ids = {s.get("signal_id") for s in existing_sig_list if s.get("signal_id")}
 
             records_collected = 0
             records_added = 0
@@ -319,14 +451,18 @@ async def run_career_intelligence_ingestion(
             all_skill_signals: List[Dict[str, Any]] = []
 
             seen_opp_dedupe_keys = set()
+            touched_opp_ids = set()
+            active_by_oid: Dict[str, Dict[str, Any]] = {}
             source_reliability_map: Dict[str, float] = {}
             source_name_map: Dict[str, str] = {}
             sources_attempted: List[Dict[str, Any]] = []
+            cp_completed_sources = set(completed_checkpoint_sources)
+            cp_failed_sources: List[str] = []
+            total_db_write_ms = 0
 
             now_iso = utc_now().isoformat()
-
-            # Load baseline metadata map for reliability updates
             meta_by_id = {s.metadata.source_id: s.metadata for s in all_sources}
+            t_proc_start = time.monotonic()
 
             for res in fetch_results:
                 sid = res.source_id
@@ -337,118 +473,127 @@ async def run_career_intelligence_ingestion(
                 prev_fail = int(prev_doc.get("consecutive_failures", 0))
                 base_rel = meta_by_id[sid].baseline_reliability if sid in meta_by_id else 0.9
 
-                src_record_count = (
+                src_raw = (
                     len(res.opportunities)
                     + len(res.skill_signals)
                     + len(res.learning_resources)
                     + len(res.emerging_signals)
                 )
+                src_norm = 0
+                src_rej = 0
+                src_rej_reasons: Dict[str, int] = {}
+                src_added = 0
+                src_updated = 0
 
-                if res.status == "unconfigured":
+                opp_ops: List[Dict[str, Any]] = []
+                res_ops: List[Dict[str, Any]] = []
+                sig_ops: List[Dict[str, Any]] = []
+                src_status_patch: Dict[str, Any] = {}
+
+                if res.status == "resumed_skipped":
                     source_reliability_map[sid] = prev_rel
-                    await database.intelligence_sources.update_one(
-                        {"source_id": sid},
-                        {"$set": {
-                            "source_status": "unconfigured",
-                            "error_message": res.error_message,
-                            "updated_at": now_iso,
-                        }},
-                    )
+                    saved_sigs = cp_skill_signals_by_source.get(sid) or []
+                    if saved_sigs:
+                        all_skill_signals.extend(saved_sigs)
+                elif res.status == "unconfigured":
+                    source_reliability_map[sid] = prev_rel
+                    src_status_patch = {
+                        "source_status": "unconfigured",
+                        "error_message": res.error_message,
+                        "updated_at": now_iso,
+                    }
                 elif res.status == "disabled":
                     source_reliability_map[sid] = prev_rel
-                    await database.intelligence_sources.update_one(
-                        {"source_id": sid},
-                        {"$set": {"source_status": "disabled", "updated_at": now_iso}},
-                    )
+                    src_status_patch = {"source_status": "disabled", "updated_at": now_iso}
                 elif res.status == "failed":
                     new_fail = prev_fail + 1
                     new_rel = round(max(0.2, prev_rel - 0.15), 2)
                     new_status = "failing" if new_fail >= 3 else "degraded"
                     source_reliability_map[sid] = new_rel
                     errors.append({"source_id": sid, "error": res.error_message or "Unknown error"})
-                    await database.intelligence_sources.update_one(
-                        {"source_id": sid},
-                        {"$set": {
-                            "source_status": new_status,
-                            "last_attempted_fetch": now_iso,
-                            "consecutive_failures": new_fail,
-                            "reliability_score": new_rel,
-                            "error_message": res.error_message,
-                            "updated_at": now_iso,
-                        }},
-                    )
+                    cp_failed_sources.append(sid)
+                    src_status_patch = {
+                        "source_status": new_status,
+                        "last_attempted_fetch": now_iso,
+                        "consecutive_failures": new_fail,
+                        "reliability_score": new_rel,
+                        "error_message": res.error_message,
+                        "updated_at": now_iso,
+                    }
                 else:
-                    # Success
+                    # Success or partial
                     new_rel = round(min(base_rel, prev_rel + 0.05), 2)
                     source_reliability_map[sid] = new_rel
-                    await database.intelligence_sources.update_one(
-                        {"source_id": sid},
-                        {"$set": {
-                            "source_status": "healthy",
-                            "last_attempted_fetch": now_iso,
-                            "last_successful_fetch": now_iso,
-                            "consecutive_failures": 0,
-                            "reliability_score": new_rel,
-                            "records_last_run": src_record_count,
-                            "error_message": None,
-                            "updated_at": now_iso,
-                        }},
-                    )
+                    src_status_patch = {
+                        "source_status": "healthy",
+                        "last_attempted_fetch": now_iso,
+                        "last_successful_fetch": now_iso,
+                        "consecutive_failures": 0,
+                        "reliability_score": new_rel,
+                        "records_last_run": src_raw,
+                        "error_message": None,
+                        "updated_at": now_iso,
+                    }
 
-                sources_attempted.append({
-                    "source_id": sid,
-                    "source_name": sname,
-                    "source_type": res.source_type,
-                    "status": res.status,
-                    "records": src_record_count,
-                    "latency_ms": res.latency_ms,
-                    "error": res.error_message,
-                })
-
-                # Process opportunities safely (isolated per record)
+                # Process opportunities safely (isolated per record, zero DB round-trips per record)
                 for raw_opp in res.opportunities:
                     records_collected += 1
                     try:
                         norm_opp, rej_reason = validate_and_normalize_opportunity(raw_opp, sid, sname)
                         if rej_reason or norm_opp is None:
+                            reason_key = rej_reason or "validation_failed"
                             records_rejected += 1
+                            src_rej += 1
+                            src_rej_reasons[reason_key] = src_rej_reasons.get(reason_key, 0) + 1
                             if len(rejected_samples) < 15:
                                 rejected_samples.append({
                                     "source_id": sid,
                                     "type": "opportunity",
-                                    "reason": rej_reason or "validation_failed",
+                                    "reason": reason_key,
                                     "title": str(raw_opp.get("title", ""))[:80],
                                 })
                             continue
 
+                        src_norm += 1
                         dkey = norm_opp["dedupe_key"]
                         if dkey in seen_opp_dedupe_keys:
-                            # Cross-source duplicate within same run: skip without error
+                            src_rej_reasons["in_run_duplicate"] = src_rej_reasons.get("in_run_duplicate", 0) + 1
                             continue
                         seen_opp_dedupe_keys.add(dkey)
 
-                        existing_opp = await database.career_opportunities.find_one(
-                            {"$or": [{"opportunity_id": norm_opp["opportunity_id"]}, {"dedupe_key": dkey}]},
-                            {"_id": 0, "opportunity_id": 1},
-                        )
-                        if existing_opp:
-                            # Preserve original opportunity_id to keep URL/id stable
-                            norm_opp["opportunity_id"] = existing_opp["opportunity_id"]
-                            await database.career_opportunities.update_one(
-                                {"opportunity_id": existing_opp["opportunity_id"]},
-                                {"$set": norm_opp},
-                            )
+                        existing_oid = opp_by_id.get(norm_opp["opportunity_id"]) or opp_by_dedupe.get(dkey)
+                        if existing_oid:
+                            norm_opp["opportunity_id"] = existing_oid
+                            opp_ops.append({
+                                "type": "update",
+                                "filter": {"opportunity_id": existing_oid},
+                                "set": norm_opp,
+                            })
+                            touched_opp_ids.add(existing_oid)
+                            if norm_opp.get("expiration_status") != "expired":
+                                active_by_oid[existing_oid] = norm_opp
                             records_updated += 1
+                            src_updated += 1
                         else:
-                            await database.career_opportunities.insert_one(norm_opp)
+                            new_oid = norm_opp["opportunity_id"]
+                            opp_ops.append({"type": "insert", "doc": norm_opp})
+                            opp_by_id[new_oid] = new_oid
+                            opp_by_dedupe[dkey] = new_oid
+                            touched_opp_ids.add(new_oid)
+                            if norm_opp.get("expiration_status") != "expired":
+                                active_by_oid[new_oid] = norm_opp
                             records_added += 1
+                            src_added += 1
                     except Exception as rec_exc:
+                        reason_key = f"exception:{type(rec_exc).__name__}"
                         records_rejected += 1
+                        src_rej += 1
+                        src_rej_reasons[reason_key] = src_rej_reasons.get(reason_key, 0) + 1
                         if len(rejected_samples) < 15:
                             rejected_samples.append({
                                 "source_id": sid,
                                 "type": "opportunity",
-                                "reason": f"exception:{type(rec_exc).__name__}",
+                                "reason": reason_key,
                             })
 
                 # Process learning resources safely
@@ -457,36 +602,44 @@ async def run_career_intelligence_ingestion(
                     try:
                         norm_res, rej_reason = validate_and_normalize_learning_resource(raw_res, sid, sname)
                         if rej_reason or norm_res is None:
+                            reason_key = rej_reason or "validation_failed"
                             records_rejected += 1
+                            src_rej += 1
+                            src_rej_reasons[reason_key] = src_rej_reasons.get(reason_key, 0) + 1
                             if len(rejected_samples) < 15:
                                 rejected_samples.append({
                                     "source_id": sid,
                                     "type": "learning_resource",
-                                    "reason": rej_reason or "validation_failed",
+                                    "reason": reason_key,
                                     "title": str(raw_res.get("title", ""))[:80],
                                 })
                             continue
 
-                        existing_res = await database.learning_resources.find_one(
-                            {"resource_id": norm_res["resource_id"]},
-                            {"_id": 0, "resource_id": 1},
-                        )
-                        if existing_res:
-                            await database.learning_resources.update_one(
-                                {"resource_id": norm_res["resource_id"]},
-                                {"$set": norm_res},
-                            )
+                        src_norm += 1
+                        rid = norm_res["resource_id"]
+                        if rid in existing_res_ids:
+                            res_ops.append({
+                                "type": "update",
+                                "filter": {"resource_id": rid},
+                                "set": norm_res,
+                            })
                             records_updated += 1
+                            src_updated += 1
                         else:
-                            await database.learning_resources.insert_one(norm_res)
+                            res_ops.append({"type": "insert", "doc": norm_res})
+                            existing_res_ids.add(rid)
                             records_added += 1
+                            src_added += 1
                     except Exception as rec_exc:
+                        reason_key = f"exception:{type(rec_exc).__name__}"
                         records_rejected += 1
+                        src_rej += 1
+                        src_rej_reasons[reason_key] = src_rej_reasons.get(reason_key, 0) + 1
                         if len(rejected_samples) < 15:
                             rejected_samples.append({
                                 "source_id": sid,
                                 "type": "learning_resource",
-                                "reason": f"exception:{type(rec_exc).__name__}",
+                                "reason": reason_key,
                             })
 
                 # Process emerging signals safely
@@ -496,48 +649,117 @@ async def run_career_intelligence_ingestion(
                         sig_id = str(raw_sig.get("signal_id") or "")
                         if not sig_id or not raw_sig.get("title"):
                             records_rejected += 1
+                            src_rej += 1
+                            src_rej_reasons["missing_signal_id_or_title"] = src_rej_reasons.get("missing_signal_id_or_title", 0) + 1
                             continue
-                        existing_sig = await database.emerging_signals.find_one({"signal_id": sig_id}, {"_id": 0, "signal_id": 1})
-                        await database.emerging_signals.update_one(
-                            {"signal_id": sig_id},
-                            {"$set": raw_sig},
-                            upsert=True,
-                        )
-                        if existing_sig:
+                        src_norm += 1
+                        sig_ops.append({
+                            "type": "upsert",
+                            "filter": {"signal_id": sig_id},
+                            "set": raw_sig,
+                        })
+                        if sig_id in existing_sig_ids:
                             records_updated += 1
+                            src_updated += 1
                         else:
+                            existing_sig_ids.add(sig_id)
                             records_added += 1
-                    except Exception:
+                            src_added += 1
+                    except Exception as sig_exc:
+                        reason_key = f"exception:{type(sig_exc).__name__}"
                         records_rejected += 1
+                        src_rej += 1
+                        src_rej_reasons[reason_key] = src_rej_reasons.get(reason_key, 0) + 1
 
                 # Accumulate skill signals
                 if res.skill_signals:
                     records_collected += len(res.skill_signals)
+                    src_norm += len(res.skill_signals)
                     all_skill_signals.extend(res.skill_signals)
+                    cp_skill_signals_by_source[sid] = res.skill_signals
 
-            # Expiration + legacy geo classification sweep across stored opportunities
-            stored_opps = await database.career_opportunities.find(
-                {},
-                {
-                    "_id": 0,
-                    "opportunity_id": 1,
-                    "published_at": 1,
-                    "expires_at": 1,
-                    "expiration_status": 1,
-                    "geo_tier": 1,
-                    "india_eligible": 1,
-                    "geo_score": 1,
-                    "tracked_cities": 1,
-                    "location": 1,
-                    "raw_location": 1,
-                    "country": 1,
-                    "work_mode": 1,
-                    "title": 1,
-                    "description_excerpt": 1,
-                },
-            ).to_list(2000)
-            active_for_summary: List[Dict[str, Any]] = []
-            for sopp in stored_opps:
+                # Batch-persist this source's records & update source status in parallel
+                t_src_write = time.monotonic()
+                write_coros = []
+                if src_status_patch:
+                    write_coros.append(
+                        database.intelligence_sources.update_one(
+                            {"source_id": sid},
+                            {"$set": src_status_patch},
+                        )
+                    )
+                if opp_ops:
+                    write_coros.append(bulk_write_ops(database.career_opportunities, opp_ops))
+                if res_ops:
+                    write_coros.append(bulk_write_ops(database.learning_resources, res_ops))
+                if sig_ops:
+                    write_coros.append(bulk_write_ops(database.emerging_signals, sig_ops))
+
+                src_persist_ok = True
+                if write_coros:
+                    try:
+                        await asyncio.gather(*write_coros)
+                    except Exception as w_exc:
+                        src_persist_ok = False
+                        errors.append({"source_id": sid, "error": f"DB batch write failed ({type(w_exc).__name__})"})
+                        cp_failed_sources.append(sid)
+
+                src_write_ms = int((time.monotonic() - t_src_write) * 1000)
+                total_db_write_ms += src_write_ms
+
+                if res.status in ("success", "partial") and src_persist_ok:
+                    cp_completed_sources.add(sid)
+
+                # Incremental checkpoint save so completed sources survive mid-run interruption
+                if res.status != "resumed_skipped":
+                    await _save_checkpoint(
+                        database,
+                        cp_id,
+                        {
+                            "run_id": run_id,
+                            "status": "in_progress",
+                            "started_at": started_at.isoformat(),
+                            "completed_sources": sorted(cp_completed_sources),
+                            "failed_sources": sorted(set(cp_failed_sources)),
+                            "skill_signals_by_source": cp_skill_signals_by_source,
+                            "updated_at": utc_now().isoformat(),
+                        },
+                    )
+
+                logger.info(
+                    f"[CIE_SOURCE] source_id={sid} source_name={sname!r} status={res.status} "
+                    f"fetch_start={res.fetch_started_at} fetch_end={res.fetch_ended_at} "
+                    f"fetch_ms={res.latency_ms} raw={src_raw} normalized={src_norm} "
+                    f"rejected={src_rej} rejection_reasons={src_rej_reasons} "
+                    f"inserted={src_added} updated={src_updated} db_write_ms={src_write_ms}"
+                )
+
+                sources_attempted.append({
+                    "source_id": sid,
+                    "source_name": sname,
+                    "source_type": res.source_type,
+                    "status": res.status,
+                    "fetch_start": res.fetch_started_at,
+                    "fetch_end": res.fetch_ended_at,
+                    "fetch_duration_ms": res.latency_ms,
+                    "latency_ms": res.latency_ms,
+                    "raw_records": src_raw,
+                    "records": src_raw,
+                    "normalized_records": src_norm,
+                    "rejected_records": src_rej,
+                    "rejection_reasons": src_rej_reasons,
+                    "inserted": src_added,
+                    "updated": src_updated,
+                    "db_write_duration_ms": src_write_ms,
+                    "error": res.error_message,
+                })
+
+            # Legacy expiration + geo classification sweep using pre-fetched list + single bulk_write
+            legacy_patch_ops: List[Dict[str, Any]] = []
+            for sopp in existing_opps_list:
+                oid = sopp.get("opportunity_id")
+                if not oid or oid in touched_opp_ids:
+                    continue
                 patch_fields: Dict[str, Any] = {}
                 pub_dt = parse_verified_date(sopp.get("published_at"))
                 exp_dt = parse_verified_date(sopp.get("expires_at"))
@@ -557,27 +779,42 @@ async def run_career_intelligence_ingestion(
                     patch_fields.update(geo)
                     sopp = {**sopp, **geo}
                 if patch_fields:
-                    await database.career_opportunities.update_one(
-                        {"opportunity_id": sopp["opportunity_id"]},
-                        {"$set": patch_fields},
-                    )
+                    legacy_patch_ops.append({
+                        "type": "update",
+                        "filter": {"opportunity_id": oid},
+                        "set": patch_fields,
+                    })
                 if new_exp_status != "expired":
-                    active_for_summary.append(sopp)
+                    active_by_oid[oid] = sopp
 
-            geo_distribution = compute_geographic_summary(active_for_summary)
+            if legacy_patch_ops:
+                t_leg = time.monotonic()
+                await bulk_write_ops(database.career_opportunities, legacy_patch_ops)
+                total_db_write_ms += int((time.monotonic() - t_leg) * 1000)
+
+            process_persist_ms = int((time.monotonic() - t_proc_start) * 1000)
+            geo_distribution = compute_geographic_summary(list(active_by_oid.values()))
 
             # Recalculate explainable trend scores & daily history snapshots
-            trend_summary = await recalculate_trends_and_history(
-                db=database,
-                skill_signals=all_skill_signals,
-                source_reliability_map=source_reliability_map,
-                source_name_map=source_name_map,
-            )
+            try:
+                trend_summary = await recalculate_trends_and_history(
+                    db=database,
+                    skill_signals=all_skill_signals,
+                    source_reliability_map=source_reliability_map,
+                    source_name_map=source_name_map,
+                )
+            except Exception as sc_exc:
+                logger.error(f"Trend calculation failed: {type(sc_exc).__name__}", exc_info=True)
+                errors.append({"scope": "scoring", "error": f"Trend calculation failed ({type(sc_exc).__name__})"})
+                trend_summary = {"status": "failed", "scoring_duration_ms": 0, "db_write_duration_ms": 0}
 
-            # Determine overall run status
-            succeeded = [s for s in sources_attempted if s["status"] == "success"]
+            # Determine honest overall run status
+            succeeded = [s for s in sources_attempted if s["status"] in ("success", "partial", "resumed_skipped")]
             failed = [s for s in sources_attempted if s["status"] == "failed"]
-            if succeeded and not failed:
+            scoring_ok = trend_summary.get("status") != "failed"
+            if not scoring_ok:
+                overall_status = "failed"
+            elif succeeded and not failed:
                 overall_status = "completed"
             elif succeeded and failed:
                 overall_status = "partial_success"
@@ -586,8 +823,46 @@ async def run_career_intelligence_ingestion(
             else:
                 overall_status = "completed"
 
+            # Finalize checkpoint: clear on clean completion so next scheduled run refreshes everything;
+            # retain failed/completed sets if partial_success or failed for safe --resume.
+            if overall_status == "completed":
+                await _save_checkpoint(
+                    database,
+                    cp_id,
+                    {
+                        "run_id": run_id,
+                        "status": "completed",
+                        "started_at": started_at.isoformat(),
+                        "completed_at": utc_now().isoformat(),
+                        "completed_sources": [],
+                        "failed_sources": [],
+                        "updated_at": utc_now().isoformat(),
+                    },
+                )
+            else:
+                await _save_checkpoint(
+                    database,
+                    cp_id,
+                    {
+                        "run_id": run_id,
+                        "status": "partial_failure",
+                        "started_at": started_at.isoformat(),
+                        "completed_sources": sorted(cp_completed_sources),
+                        "failed_sources": sorted(set(cp_failed_sources)),
+                        "updated_at": utc_now().isoformat(),
+                    },
+                )
+
             completed_at = utc_now()
             duration_ms = int((time.monotonic() - t0) * 1000)
+            phase_timings = {
+                "fetch_phase_ms": fetch_phase_ms,
+                "process_and_persist_ms": process_persist_ms,
+                "db_write_ingestion_ms": total_db_write_ms,
+                "scoring_compute_ms": trend_summary.get("scoring_duration_ms", 0),
+                "scoring_db_write_ms": trend_summary.get("db_write_duration_ms", 0),
+                "total_duration_ms": duration_ms,
+            }
 
             run_update = {
                 "completed_at": completed_at.isoformat(),
@@ -602,6 +877,7 @@ async def run_career_intelligence_ingestion(
                 "trend_calculation_status": trend_summary.get("status", "completed"),
                 "trend_summary": trend_summary,
                 "geo_distribution": geo_distribution,
+                "phase_timings": phase_timings,
                 "duration_ms": duration_ms,
             }
             run_doc.update(run_update)
@@ -640,8 +916,11 @@ async def run_career_intelligence_ingestion(
             # Invalidate in-memory caches so fresh intelligence surfaces immediately
             cache.invalidate()
             logger.info(
-                f"CIE ingestion {run_id} ({overall_status}): "
-                f"collected={records_collected}, added={records_added}, updated={records_updated}, rejected={records_rejected}"
+                f"[CIE_PIPELINE] run_id={run_id} status={overall_status} "
+                f"fetch_ms={fetch_phase_ms} process_persist_ms={process_persist_ms} "
+                f"db_write_ms={total_db_write_ms} scoring_ms={phase_timings['scoring_compute_ms']} "
+                f"scoring_db_write_ms={phase_timings['scoring_db_write_ms']} total_ms={duration_ms} "
+                f"collected={records_collected} added={records_added} updated={records_updated} rejected={records_rejected}"
             )
             return run_doc
 

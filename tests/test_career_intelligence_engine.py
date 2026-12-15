@@ -199,6 +199,7 @@ class FakeCIEDB:
         self.emerging_signals = FakeCollection()
         self.ingestion_runs = FakeCollection()
         self.cie_locks = FakeCollection()
+        self.cie_checkpoints = FakeCollection()
 
     async def command(self, cmd):
         return {"ok": 1}
@@ -703,7 +704,7 @@ async def run_cie_tests():
         assert len(fake_db.learning_resources.docs) == 1
         assert len(fake_db.skill_trends.docs) >= 3
 
-        # Re-running same ingestion must be idempotent (updates rather than creating duplicates)
+        # Re-running same ingestion without resume must be idempotent (updates rather than creating duplicates)
         run_res2 = await run_career_intelligence_ingestion(
             db=fake_db,
             trigger="test_repeat",
@@ -716,10 +717,105 @@ async def run_cie_tests():
         )
         assert len(fake_db.career_opportunities.docs) == 4
         assert run_res2["records_added"] == 0
+        assert "phase_timings" in run_res2 and "total_duration_ms" in run_res2["phase_timings"]
+        assert all("fetch_duration_ms" in sa and "db_write_duration_ms" in sa for sa in run_res2["sources_attempted"])
 
         record("Partial source failure tolerance, deduplication & idempotent re-runs")
     except Exception as e:
         record("Partial source failure tolerance, deduplication & idempotent re-runs", e)
+
+    # 4b. Bulk Upserts & Resumable Source Checkpoints
+    try:
+        from cie.db_ops import bulk_write_ops
+
+        class MockBulkResult:
+            inserted_count = 1
+            upserted_count = 2
+            modified_count = 1
+
+        class MockBulkCollection:
+            def __init__(self):
+                self.batch_sizes = []
+
+            async def bulk_write(self, ops, ordered=False):
+                self.batch_sizes.append(len(ops))
+                return MockBulkResult()
+
+        mcol = MockBulkCollection()
+        bstats = await bulk_write_ops(
+            mcol,
+            [
+                {"type": "insert", "doc": {"id": 1}},
+                {"type": "upsert", "filter": {"id": 2}, "set": {"x": 2}, "set_on_insert": {"y": 1}},
+                {"type": "upsert", "filter": {"id": 3}, "set": {"x": 3}},
+                {"type": "update", "filter": {"id": 4}, "set": {"x": 4}},
+            ],
+            batch_size=2,
+        )
+        assert mcol.batch_sizes == [2, 2] and bstats["batches"] == 2
+
+        # Checkpoint resume test: run 1 fails stub_fail_3, run 2 recovers stub_fail_3 & skips already-persisted sources
+        class StubRecoverableSource(BaseIntelligenceSource):
+            metadata = StubFailingSource.metadata
+            fail_mode = True
+
+            async def collect(self, client):
+                if self.fail_mode:
+                    return SourceFetchResult(
+                        source_id=self.metadata.source_id,
+                        source_name=self.metadata.source_name,
+                        source_type=self.metadata.source_type,
+                        status="failed",
+                        error_message="HTTP 503",
+                        http_status=503,
+                    )
+                return SourceFetchResult(
+                    source_id=self.metadata.source_id,
+                    source_name=self.metadata.source_name,
+                    source_type=self.metadata.source_type,
+                    status="success",
+                    skill_signals=[{"skill_name": "Docker", "weight": 2, "source_id": self.metadata.source_id}],
+                )
+
+        cp_db = FakeCIEDB()
+        rec_src = StubRecoverableSource()
+        res_p1 = await run_career_intelligence_ingestion(
+            db=cp_db,
+            trigger="worker:all",
+            source_filter=None,
+            sources_override=[StubHealthyJobsSource(), StubHealthySignalsAndResourcesSource(), rec_src],
+            resume=True,
+            checkpoint_key="test_resume_cp",
+        )
+        assert res_p1["status"] == "partial_success"
+        cp_saved = await cp_db.cie_checkpoints.find_one({"checkpoint_id": "test_resume_cp"})
+        assert cp_saved and cp_saved["status"] == "partial_failure"
+        assert "stub_jobs_1" in cp_saved["completed_sources"] and "stub_failing_3" in cp_saved["failed_sources"]
+
+        # Recover failing source and resume: stub_jobs_1 & stub_signals_2 must be resumed_skipped, stub_failing_3 runs!
+        rec_src.fail_mode = False
+        res_p2 = await run_career_intelligence_ingestion(
+            db=cp_db,
+            trigger="worker:all",
+            source_filter=None,
+            sources_override=[StubHealthyJobsSource(), StubHealthySignalsAndResourcesSource(), rec_src],
+            resume=True,
+            checkpoint_key="test_resume_cp",
+        )
+        assert res_p2["status"] == "completed"
+        statuses_by_id = {s["source_id"]: s["status"] for s in res_p2["sources_attempted"]}
+        assert statuses_by_id["stub_jobs_1"] == "resumed_skipped"
+        assert statuses_by_id["stub_signals_2"] == "resumed_skipped"
+        assert statuses_by_id["stub_failing_3"] == "success"
+        assert len(cp_db.career_opportunities.docs) == 4  # zero duplicates on resume
+        cp_cleared = await cp_db.cie_checkpoints.find_one({"checkpoint_id": "test_resume_cp"})
+        assert cp_cleared["status"] == "completed" and cp_cleared["completed_sources"] == []
+
+        record("Bulk upserts batching & resumable source checkpoint recovery")
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        record("Bulk upserts batching & resumable source checkpoint recovery", repr(e))
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
         try:
